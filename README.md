@@ -27,12 +27,16 @@ zk-alloc keeps them instead.
   no re-zeroing. This is where the speedup comes from.
 - **The cache is sharded per thread**, so concurrent provers rarely contend,
   and regions are fungible: a buffer freed on one thread can be reused on any
-  other with no cross-thread handoff.
+  other: a thread with nothing cached takes from another shard before it asks
+  the kernel.
 - **Regions are advised for transparent huge pages** (`madvise(MADV_HUGEPAGE)`)
   to cut TLB pressure on the big arrays. No hugetlb pool setup is required, but
   the host's THP must be enabled (`madvise` or `always` in
   `/sys/kernel/mm/transparent_hugepage/enabled`); where it is disabled — some
   VMs and containers — this is simply a no-op, not an error.
+- **Growing a buffer moves pages instead of copying them.** When a large `Vec`
+  outgrows its size class and no warm region of the next one is cached, the
+  pages are remapped with `mremap`, and only the added tail is faulted in.
 - **Small allocations go to the system allocator**, which already handles a
   `Box<T>` or a short `String` well — there's nothing to gain by reimplementing
   it, so we don't.
@@ -179,7 +183,7 @@ unsafe { arena.reset() };   // O(1); all pointers from the arena are now invalid
 ### Secret witness data
 
 [`SecretBuf`] is a swap-locked (`mlock`), guard-fenced, wipe-on-drop buffer for
-private inputs:
+private inputs, left out of core dumps:
 
 ```rust
 use zk_alloc::SecretBuf;

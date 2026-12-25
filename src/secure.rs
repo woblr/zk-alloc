@@ -5,6 +5,8 @@
 //! - **locked into RAM** (`mlock`), so the secret is never paged to swap;
 //! - **fenced by guard pages** on both sides, so an off-by-one read or write
 //!   into neighbouring data faults instead of silently leaking or corrupting;
+//! - **left out of core dumps** (`MADV_DONTDUMP`), so a crash does not write the
+//!   secret to disk;
 //! - **wiped on drop** with `explicit_bzero`, which the compiler may not elide.
 //!
 //! It does not protect copies you make elsewhere: a field element read into a
@@ -12,6 +14,7 @@
 //! reach. Keep secrets in the buffer as long as you can, and clear stack
 //! copies yourself.
 
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::slice;
 
@@ -35,6 +38,16 @@ pub struct SecretBuf {
     data_pages: usize,
     /// Whether the data pages are currently locked into RAM.
     locked: bool,
+}
+
+/// Shows the length and lock state, never the contents.
+impl fmt::Debug for SecretBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretBuf")
+            .field("len", &self.len)
+            .field("locked", &self.locked)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SecretBuf {
@@ -64,6 +77,9 @@ impl SecretBuf {
             return Err(MapFailed { bytes: total });
         }
 
+        // Best effort, like locking: a kernel without core dump support may
+        // refuse, and then there is nothing to protect against.
+        sys::exclude_from_dumps(data, data_pages);
         let locked = sys::lock(data, data_pages);
 
         Ok(Self {
@@ -163,6 +179,28 @@ mod tests {
         // Must not wrap around into a tiny mapping with a huge `len`.
         assert!(SecretBuf::new(usize::MAX).is_err());
         assert!(SecretBuf::new(usize::MAX - 2 * page_size()).is_err());
+    }
+
+    #[test]
+    fn debug_does_not_print_contents() {
+        let mut s = SecretBuf::new(4).unwrap();
+        s.fill(0xAB);
+        let text = format!("{s:?}");
+        assert!(text.contains("len: 4"), "{text}");
+        assert!(!text.contains("171") && !text.contains("ab"), "{text}");
+    }
+
+    #[test]
+    fn excluded_from_core_dumps() {
+        let s = SecretBuf::new(4096).unwrap();
+        let start = format!("{:x}-", s.as_ptr() as usize);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let flags = smaps
+            .lines()
+            .skip_while(|l| !l.starts_with(&start))
+            .find(|l| l.starts_with("VmFlags:"))
+            .expect("mapping not listed");
+        assert!(flags.split_whitespace().any(|f| f == "dd"), "{flags}");
     }
 
     #[test]

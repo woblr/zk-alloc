@@ -84,8 +84,17 @@ unsafe impl GlobalAlloc for ZkAlloc {
             return ptr;
         }
 
-        // Anything else (crossing the threshold, or changing class): allocate
-        // fresh, copy the overlap, free the old block.
+        // Growing within the large path: may be able to move the pages instead of
+        // copying them.
+        if old_size >= LARGE_THRESHOLD && new_size > old_size {
+            let new_ptr = cache::grow(ptr, old_size, new_size, layout.align());
+            if !new_ptr.is_null() {
+                return new_ptr;
+            }
+        }
+
+        // Anything else (crossing the threshold, or shrinking to a smaller
+        // class): allocate fresh, copy the overlap, free the old block.
         let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
         let new_ptr = self.alloc(new_layout);
         if !new_ptr.is_null() {
@@ -188,6 +197,62 @@ mod tests {
             assert_eq!(a, b as usize, "should take the region from its shard");
             ALLOC.dealloc(b, layout);
         }
+    }
+
+    /// Grow through several classes and check the contents
+    /// and the alignment at every step.
+    unsafe fn check_growth(sizes: &[usize], align: usize, prepare: unsafe fn(*mut u8, usize)) {
+        let layout = |size| Layout::from_size_align(size, align).unwrap();
+        let word = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut size = sizes[0];
+        let mut p = ALLOC.alloc(layout(size));
+        assert!(!p.is_null());
+        let mut filled = 0;
+        for &next in sizes.iter().skip(1).chain([&0]) {
+            for i in filled..size / 8 {
+                p.cast::<u64>().add(i).write(word(i));
+            }
+            filled = size / 8;
+            for i in 0..filled {
+                assert_eq!(p.cast::<u64>().add(i).read(), word(i), "word {i} at {size}");
+            }
+            if next == 0 {
+                break;
+            }
+            prepare(p, size);
+            p = ALLOC.realloc(p, layout(size), next);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % align, 0);
+            size = next;
+        }
+        ALLOC.dealloc(p, layout(size));
+    }
+
+    const MB: usize = 1024 * 1024;
+
+    #[test]
+    fn realloc_growth_keeps_contents() {
+        let sizes = [70_000, MB, 7 * MB, 14 * MB, 28 * MB, 300 * MB, 340 * MB];
+        unsafe {
+            check_growth(&sizes, 8, |_, _| {});
+            // Again, now that some of these classes are cached.
+            check_growth(&sizes, 8, |_, _| {});
+        }
+    }
+
+    #[test]
+    fn realloc_growth_keeps_large_alignment() {
+        unsafe { check_growth(&[6 * MB, 12 * MB, 24 * MB], 8 * MB, |_, _| {}) };
+    }
+
+    #[test]
+    fn realloc_growth_falls_back_to_copy() {
+        // Splitting the mapping makes mremap refuse to grow it.
+        unsafe fn split(p: *mut u8, size: usize) {
+            let half = (size / 2) & !(MB - 1);
+            assert_eq!(libc::madvise(p.cast(), half, libc::MADV_DONTDUMP), 0);
+        }
+        unsafe { check_growth(&[40 * MB, 80 * MB], 8, split) };
     }
 
     #[test]

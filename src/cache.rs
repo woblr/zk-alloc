@@ -47,18 +47,35 @@ struct FreeNode {
 
 struct ShardCache {
     heads: [*mut FreeNode; MAX_CLASSES],
+    /// Bytes on this shard's lists.
+    bytes: usize,
+    /// This shard's share of the cache ceiling, already counted in [`RESERVED`].
+    /// Always at least `bytes`; the excess is slack, so a shard that frees and
+    /// reuses small regions does not touch the global counter every time.
+    reserved: usize,
+    /// Allocations served from this shard.
+    hits: u64,
 }
+
+/// Sum of every shard's `reserved`. Never stays above the cache ceiling.
+static RESERVED: AtomicUsize = AtomicUsize::new(0);
 
 // The raw pointers only ever name regions this allocator owns, and every access
 // goes through the shard mutex, so sharing across threads is sound.
 unsafe impl Send for ShardCache {}
 
+/// Aligned so that no two shards share a cache line (128 covers the adjacent-line
+/// prefetcher).
+#[repr(align(128))]
 struct Shard(Mutex<ShardCache>);
 
 impl Shard {
     const fn new() -> Self {
         Shard(Mutex::new(ShardCache {
             heads: [ptr::null_mut(); MAX_CLASSES],
+            bytes: 0,
+            reserved: 0,
+            hits: 0,
         }))
     }
 
@@ -82,19 +99,41 @@ impl Shard {
             return ptr::null_mut();
         }
         // SAFETY: `head` is a region we cached, large enough to hold a FreeNode.
-        cache.heads[index] = unsafe { (*head).next };
+        let (next, total) = unsafe { ((*head).next, (*head).total) };
+        cache.heads[index] = next;
+        cache.hits += 1;
+        cache.bytes -= total;
+        let excess = (cache.reserved - cache.bytes).saturating_sub(max_slack());
+        if excess > 0 {
+            cache.reserved -= excess;
+            RESERVED.fetch_sub(excess, Relaxed);
+        }
         head as *mut u8
     }
 
-    fn push(&self, index: usize, region: *mut u8, total: usize) {
+    /// Cache a region. Returns false, leaving the region with the caller, if
+    /// that would push the cache past its ceiling.
+    #[must_use]
+    fn push(&self, index: usize, region: *mut u8, total: usize) -> bool {
         let node = region as *mut FreeNode;
         let mut cache = lock(&self.0);
+        let needed = (cache.bytes + total).saturating_sub(cache.reserved);
+        if needed > 0 {
+            let before = RESERVED.fetch_add(needed, Relaxed);
+            if before.saturating_add(needed) > cache_ceiling() {
+                RESERVED.fetch_sub(needed, Relaxed);
+                return false;
+            }
+            cache.reserved += needed;
+        }
+        cache.bytes += total;
         // SAFETY: `region` is ours and at least `total` (>= a FreeNode) bytes.
         unsafe {
             (*node).next = cache.heads[index];
             (*node).total = total;
         }
         cache.heads[index] = node;
+        true
     }
 
     /// Advise every cached region as `MADV_FREE`: the regions stay in the cache
@@ -143,8 +182,19 @@ impl Shard {
                 node = next;
             }
         }
+        RESERVED.fetch_sub(cache.reserved, Relaxed);
+        cache.reserved = 0;
+        cache.bytes = 0;
         freed
     }
+}
+
+/// How much unused ceiling a shard may hold on to. Small enough that all shards
+/// together can never withhold more than an eighth of the ceiling.
+#[inline]
+fn max_slack() -> usize {
+    const MAX: usize = 1024 * 1024;
+    (cache_ceiling() / (8 * num_shards())).min(MAX)
 }
 
 static SHARDS: [Shard; MAX_SHARDS] = [const { Shard::new() }; MAX_SHARDS];
@@ -219,19 +269,12 @@ fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     let class = class_of(size);
     let ra = region_align(class.total);
 
-    // Too large to retain, or aligned beyond what a pooled region guarantees:
-    // map it directly and don't track it in the cache.
-    if class.total > CACHE_MAX_REGION || align > HUGE_PAGE {
-        return (map_fresh(class.total, align.max(ra)), false);
-    }
-
-    // A pooled region of this class is exactly `ra`-aligned, so it can only
-    // satisfy requests whose alignment it already meets.
-    if align <= ra {
+    // Regions too large to retain are never in the cache. A pooled region of this
+    // class is only guaranteed to be `ra`-aligned, so it can only satisfy
+    // requests whose alignment that meets.
+    if class.total <= CACHE_MAX_REGION && align <= ra {
         let region = take_cached(class.index);
         if !region.is_null() {
-            STATS.hits.fetch_add(1, Relaxed);
-            STATS.cached_bytes.fetch_sub(class.total, Relaxed);
             return (region, true);
         }
     }
@@ -239,28 +282,52 @@ fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     (map_fresh(class.total, align.max(ra)), false)
 }
 
+/// Grow a large allocation into a bigger size class. Returns null if it could
+/// not, in which case the old allocation is untouched.
+///
+/// If a warm region of the new class is cached, copying into it is cheapest.
+/// Otherwise the old pages are moved into a new mapping with `mremap`: nothing
+/// is copied, and only the added tail has to be faulted in.
+///
+/// # Safety
+/// `ptr` must be a live allocation from this module of `old_size` bytes and
+/// alignment `align`, and `new_size` must be larger.
+pub unsafe fn grow(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    let old = class_of(old_size);
+    let (new_ptr, reused) = acquire(new_size, align);
+    if new_ptr.is_null() {
+        return new_ptr;
+    }
+
+    // Below a huge page, the page-table work costs as much as the copy.
+    if !reused && old.total >= HUGE_PAGE {
+        let new = class_of(new_size);
+        if sys::move_into(ptr, old.total, new_ptr, new.total) {
+            STATS.unmapped.fetch_add(1, Relaxed);
+            return new_ptr;
+        }
+        // A failed move may or may not have removed the target mapping, so it
+        // can be neither used nor unmapped. Abandon it (at worst this leaks
+        // untouched address space) and let the caller copy.
+        return ptr::null_mut();
+    }
+
+    ptr::copy_nonoverlapping(ptr, new_ptr, old_size);
+    dealloc(ptr, old_size, align);
+    new_ptr
+}
+
 /// Return a large region. Caches it for reuse unless that would push the cache
 /// past its byte ceiling, in which case the pages go back to the kernel.
 pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
     let class = class_of(size);
 
-    if class.total > CACHE_MAX_REGION || align > HUGE_PAGE {
-        sys::unmap(ptr, class.total);
-        STATS.unmapped.fetch_add(1, Relaxed);
+    let cacheable = class.total <= CACHE_MAX_REGION && align <= HUGE_PAGE;
+    if cacheable && SHARDS[shard_index()].push(class.index, ptr, class.total) {
         return;
     }
-
-    // Count the bytes before the region becomes visible to other threads. Every
-    // subtraction then follows the matching addition, so the counter can never
-    // wrap below zero (which would disable caching for good).
-    let before = STATS.cached_bytes.fetch_add(class.total, Relaxed);
-    if before.saturating_add(class.total) <= cache_ceiling() {
-        SHARDS[shard_index()].push(class.index, ptr, class.total);
-    } else {
-        STATS.cached_bytes.fetch_sub(class.total, Relaxed);
-        sys::unmap(ptr, class.total);
-        STATS.unmapped.fetch_add(1, Relaxed);
-    }
+    sys::unmap(ptr, class.total);
+    STATS.unmapped.fetch_add(1, Relaxed);
 }
 
 #[inline]
@@ -278,28 +345,31 @@ fn map_fresh(total: usize, align: usize) -> *mut u8 {
 /// Useful between unrelated jobs in a long-lived process: it trades the warm
 /// cache for a lower resident footprint. Live allocations are untouched.
 pub fn release_all() -> usize {
-    let n = num_shards();
-    let mut freed = 0;
-    for shard in SHARDS.iter().take(n) {
-        freed += shard.drain();
-    }
-    // Subtract exactly what was drained. Storing zero would be wrong: another
-    // thread may have cached a region in an already-drained shard, and taking
-    // that region back out would then wrap the counter.
-    STATS.cached_bytes.fetch_sub(freed, Relaxed);
-    freed
+    SHARDS.iter().take(num_shards()).map(Shard::drain).sum()
 }
 
 /// Advise every cached region reclaimable under memory pressure while keeping
 /// it in the cache. Returns bytes softened.
 pub fn soften_all() -> usize {
-    let n = num_shards();
-    SHARDS.iter().take(n).map(Shard::soften).sum()
+    SHARDS.iter().take(num_shards()).map(Shard::soften).sum()
 }
 
 /// Total bytes currently parked in the cache.
 pub fn cached_bytes() -> usize {
-    STATS.cached_bytes.load(Relaxed)
+    totals().1
+}
+
+/// Cache hits so far and bytes currently cached, summed over the shards. Not a
+/// snapshot: a region that moves between shards meanwhile can be counted twice
+/// or not at all.
+pub fn totals() -> (u64, usize) {
+    SHARDS
+        .iter()
+        .take(num_shards())
+        .fold((0, 0), |(hits, bytes), shard| {
+            let cache = lock(&shard.0);
+            (hits + cache.hits, bytes + cache.bytes)
+        })
 }
 
 #[cfg(test)]
