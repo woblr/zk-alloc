@@ -15,7 +15,7 @@
 use std::ops::{Deref, DerefMut};
 use std::slice;
 
-use crate::config::PAGE;
+use crate::config::page_size;
 use crate::error::MapFailed;
 use crate::sys;
 use crate::sys::round_up;
@@ -43,23 +43,26 @@ impl SecretBuf {
     /// The mapping is locked into RAM where permitted; locking can fail without
     /// privileges or against `RLIMIT_MEMLOCK`, and that is reported by
     /// [`is_locked`](Self::is_locked) rather than as an error, since the buffer
-    /// is still usable and still wiped on drop.
+    /// is still usable and still wiped on drop. Failing to install the guard
+    /// pages is an error.
     pub fn new(len: usize) -> Result<Self, MapFailed> {
-        let data_pages = round_up(len.max(1), PAGE);
-        let total = PAGE + data_pages + PAGE;
+        let page = page_size();
+        let too_big = MapFailed { bytes: len };
+        let data_pages = round_up(len.max(1), page).ok_or(too_big)?;
+        let total = data_pages.checked_add(2 * page).ok_or(too_big)?;
 
-        let base = sys::map(total, PAGE);
+        let base = sys::map(total, page);
         if base.is_null() {
             return Err(MapFailed { bytes: total });
         }
 
         // SAFETY: `base` spans `total` bytes; the guard ranges are within it.
-        let data = unsafe { base.add(PAGE) };
+        let data = unsafe { base.add(page) };
         let rear = unsafe { data.add(data_pages) };
-        let front_ok = sys::protect_none(base, PAGE);
-        let rear_ok = sys::protect_none(rear, PAGE);
-        debug_assert!(front_ok, "failed to install leading guard page");
-        debug_assert!(rear_ok, "failed to install trailing guard page");
+        if !sys::protect_none(base, page) || !sys::protect_none(rear, page) {
+            sys::unmap(base, total);
+            return Err(MapFailed { bytes: total });
+        }
 
         let locked = sys::lock(data, data_pages);
 
@@ -153,6 +156,13 @@ mod tests {
     fn length_is_exact_even_when_unaligned() {
         let s = SecretBuf::new(1000).unwrap();
         assert_eq!(s.len(), 1000);
+    }
+
+    #[test]
+    fn oversized_length_is_an_error() {
+        // Must not wrap around into a tiny mapping with a huge `len`.
+        assert!(SecretBuf::new(usize::MAX).is_err());
+        assert!(SecretBuf::new(usize::MAX - 2 * page_size()).is_err());
     }
 
     #[test]

@@ -6,9 +6,24 @@
 
 use std::sync::OnceLock;
 
-/// Base page size. Linux on x86-64/aarch64 uses 4 KiB; we assume that here and
-/// only ever round *up* to it, so a larger real page never breaks correctness.
+/// Smallest page size Linux uses on the targets we support, and the alignment
+/// every mapping is guaranteed to have. Code that must land exactly on a page
+/// boundary (guard pages, `madvise` ranges) needs [`page_size`] instead.
 pub const PAGE: usize = 4096;
+
+/// The kernel's actual page size: 4 KiB on x86-64, but 16 or 64 KiB on some
+/// aarch64 kernels.
+pub fn page_size() -> usize {
+    static P: OnceLock<usize> = OnceLock::new();
+    *P.get_or_init(|| {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page > 0 {
+            page as usize
+        } else {
+            PAGE
+        }
+    })
+}
 
 /// Transparent-huge-page size (2 MiB). Large regions are aligned to this so the
 /// kernel can back them with huge pages after `madvise(MADV_HUGEPAGE)`.

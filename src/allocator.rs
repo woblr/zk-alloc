@@ -101,7 +101,9 @@ mod tests {
     use super::*;
 
     // Exercise the allocator directly without installing it globally, so the
-    // test process keeps its normal allocator.
+    // test process keeps its normal allocator. The cache is process-global and
+    // tests run in parallel, so tests that expect a region back use a size class
+    // of their own.
     const ALLOC: ZkAlloc = ZkAlloc::new();
 
     #[test]
@@ -136,7 +138,7 @@ mod tests {
 
     #[test]
     fn large_alloc_zeroed_clears_reused_region() {
-        let layout = Layout::from_size_align(2 * 1024 * 1024, 64).unwrap();
+        let layout = Layout::from_size_align(3 * 1024 * 1024, 64).unwrap();
         unsafe {
             let a = ALLOC.alloc(layout);
             std::ptr::write_bytes(a, 0xFF, layout.size());
@@ -148,6 +150,43 @@ mod tests {
                 assert_eq!(*z.add(i), 0, "byte {i} not zeroed");
             }
             ALLOC.dealloc(z, layout);
+        }
+    }
+
+    #[test]
+    fn alloc_zeroed_clears_locked_pages() {
+        // MADV_DONTNEED fails on locked pages, so zeroing needs a fallback.
+        let layout = Layout::from_size_align(80 * 1024, 64).unwrap();
+        unsafe {
+            let a = ALLOC.alloc(layout);
+            std::ptr::write_bytes(a, 0xFF, layout.size());
+            if libc::mlock(a.cast(), 4096) != 0 {
+                eprintln!("mlock not permitted here, skipping");
+                ALLOC.dealloc(a, layout);
+                return;
+            }
+            ALLOC.dealloc(a, layout);
+
+            let z = ALLOC.alloc_zeroed(layout);
+            assert_eq!(z, a, "should reuse the locked region");
+            let bytes = std::slice::from_raw_parts(z, layout.size());
+            assert!(bytes.iter().all(|&b| b == 0), "stale bytes returned");
+            libc::munlock(z.cast(), 4096);
+            ALLOC.dealloc(z, layout);
+        }
+    }
+
+    #[test]
+    fn region_freed_on_another_thread_is_reused() {
+        let layout = Layout::from_size_align(5 * 1024 * 1024, 64).unwrap();
+        unsafe {
+            let a = ALLOC.alloc(layout) as usize;
+            std::thread::spawn(move || ALLOC.dealloc(a as *mut u8, layout))
+                .join()
+                .unwrap();
+            let b = ALLOC.alloc(layout);
+            assert_eq!(a, b as usize, "should take the region from its shard");
+            ALLOC.dealloc(b, layout);
         }
     }
 

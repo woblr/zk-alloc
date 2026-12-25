@@ -31,7 +31,7 @@ pub struct Arena {
 impl Arena {
     /// Reserve an arena of at least `bytes`, rounded up to a huge-page boundary.
     pub fn with_capacity(bytes: usize) -> Result<Self, MapFailed> {
-        let capacity = round_up(bytes.max(PAGE), HUGE_PAGE);
+        let capacity = round_up(bytes.max(PAGE), HUGE_PAGE).ok_or(MapFailed { bytes })?;
         let base = sys::map(capacity, HUGE_PAGE);
         if base.is_null() {
             return Err(MapFailed { bytes: capacity });
@@ -167,6 +167,11 @@ mod tests {
         let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
         assert!(!arena.alloc(arena.capacity(), 1).is_null());
         assert!(arena.alloc(1, 1).is_null());
+    }
+
+    #[test]
+    fn oversized_capacity_is_an_error() {
+        assert!(Arena::with_capacity(usize::MAX).is_err());
     }
 
     #[test]
