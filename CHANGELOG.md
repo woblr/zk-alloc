@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without revealing its contents.
 
 ### Changed
+- `alloc_zeroed` overwrites reused regions smaller than 2 MiB instead of
+  dropping their pages, which is much faster for buffers that are then filled.
 - Growing a large `Vec` moves its pages with `mremap` instead of copying them
   when no cached region of the new size is available.
 - Hit and byte counters are kept per shard, so threads reusing small cached

@@ -10,7 +10,8 @@
 //! - **msm_buckets**: many medium `2^c` bucket arrays per round, allocated
 //!   across threads, as Pippenger MSM does.
 //! - **mixed_phase**: a burst of large buffers allocated then all freed,
-//!   modelling a proof phase boundary.
+//!   modelling a proof phase boundary. The buffers are zeroed and barely
+//!   touched, the case where lazy zeroing shines.
 //! - **vec_growth**: a vector pushed to its final size without reserving, as
 //!   witness generation often does.
 //!
@@ -44,6 +45,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const FIELD: usize = 32; // BN254 scalar, bytes
+const BUCKET_WORDS: usize = 12; // projective point, 96 bytes
 
 /// One FFT-sized coefficient vector per round, written end-to-end and dropped.
 fn fft_rounds(c: &mut Criterion) {
@@ -67,7 +69,8 @@ fn fft_rounds(c: &mut Criterion) {
     group.finish();
 }
 
-/// Pippenger-style bucket arrays: several `2^c` allocations per round.
+/// Pippenger-style bucket arrays: several zeroed `2^c` allocations per round, with
+/// a point then added to every bucket.
 fn msm_buckets(c: &mut Criterion) {
     let mut group = c.benchmark_group("msm_buckets");
     for c_bits in [10usize, 14, 16] {
@@ -78,12 +81,16 @@ fn msm_buckets(c: &mut Criterion) {
             &buckets,
             |b, &buckets| {
                 b.iter(|| {
-                    let mut sets: Vec<Vec<[u8; 96]>> = Vec::with_capacity(windows);
+                    let mut sets: Vec<Vec<u64>> = Vec::with_capacity(windows);
                     for _ in 0..windows {
-                        let mut bucket = vec![[0u8; 96]; buckets];
-                        bucket[0][0] = 1;
-                        bucket[buckets - 1][0] = 2;
-                        sets.push(bucket);
+                        // A flat integer vector, so that this is a `calloc`. For
+                        // `vec![[0u8; 96]; n]` it is a fill loop whose speed
+                        // depends on codegen more than on the allocator.
+                        let mut set = vec![0u64; buckets * BUCKET_WORDS];
+                        for bucket in set.chunks_exact_mut(BUCKET_WORDS) {
+                            bucket[0] = 1;
+                        }
+                        sets.push(set);
                     }
                     black_box(&sets);
                 });

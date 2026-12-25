@@ -248,16 +248,22 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
 
 /// Like [`alloc`] but zero-initialized. A freshly mapped region is already zero
 /// (the kernel zero-fills anonymous pages on fault), so nothing is done for it.
-/// A reused region still holds its previous tenant's bytes, so its pages are
-/// dropped with `MADV_DONTNEED`: the next read of each page returns zero
-/// lazily, exactly like `calloc`. That is far cheaper than eagerly memsetting a
-/// large region the caller may only touch sparsely — the case where `calloc`
-/// would otherwise leave a custom allocator badly behind.
+///
+/// A reused region still holds its previous tenant's bytes. If it is too small
+/// for huge pages it is overwritten: that is several times faster than faulting
+/// it back in 4 KiB at a time. Otherwise its pages are dropped with
+/// `MADV_DONTNEED` and read as zero when next touched. Huge pages make those
+/// faults cheap, each is zeroed just before it is used, and a buffer that is
+/// only touched sparsely costs next to nothing.
 pub fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     let (ptr, reused) = acquire(size, align);
-    if !ptr.is_null() && reused && !sys::advise_dontneed(ptr, class_of(size).total) {
-        // The kernel refuses to drop locked pages (a process under `mlockall`,
-        // say). The caller was promised zeroes, so write them.
+    if ptr.is_null() || !reused {
+        return ptr;
+    }
+    let total = class_of(size).total;
+    // The kernel refuses to drop locked pages (a process under `mlockall`, say).
+    // The caller was promised zeroes, so write them in that case too.
+    if total < HUGE_PAGE || !sys::advise_dontneed(ptr, total) {
         // SAFETY: the region is ours and spans at least `size` bytes.
         unsafe { ptr::write_bytes(ptr, 0, size) };
     }
