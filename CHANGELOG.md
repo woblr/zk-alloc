@@ -7,18 +7,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `prover-bench/`: Plonky3 and Groth16 under each allocator.
 - `SecretBuf` is left out of core dumps (`MADV_DONTDUMP`) and implements `Debug`
   without revealing its contents.
 
 ### Changed
-- `alloc_zeroed` overwrites reused regions smaller than 2 MiB instead of
-  dropping their pages, which is much faster for buffers that are then filled.
+- `alloc_zeroed` overwrites reused regions instead of dropping their pages with
+  `MADV_DONTNEED`. In Plonky3 this cuts kernel time by up to two thirds, and
+  proving time by about 7% where huge pages are unavailable. Zeroed buffers that
+  are barely touched get slower.
 - Growing a large `Vec` moves its pages with `mremap` instead of copying them
   when no cached region of the new size is available.
 - Hit and byte counters are kept per shard, so threads reusing small cached
   regions no longer share a cache line.
 
 ### Fixed
+- **A forked child no longer deadlocks** on its first large allocation when
+  another thread of the parent was using the cache at the time of the `fork`.
 - **Sharding now works.** Every thread was mapped to the same cache shard, so
   all large allocations contended on one lock. Threads are now spread
   round-robin, and a thread whose shard is empty takes a cached region from

@@ -12,7 +12,7 @@ homepage = "https://github.com/woblr/zk-alloc"
 documentation = "https://docs.rs/zk-alloc"
 keywords = ["allocator", "zkp", "cryptography", "performance", "memory"]
 categories = ["memory-management", "cryptography"]
-exclude = [".github/", "benches/", "tests/"]
+exclude = ["prover-bench/", ".github/", "benches/", "tests/"]
 
 [features]
 default = []

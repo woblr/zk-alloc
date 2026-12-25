@@ -59,9 +59,9 @@ indicative. Median times; lower is better.
 | FFT round, 32 MB              | 10.4 ms | 10.7 ms | 793 µs  | **776 µs** |
 | FFT round, 128 MB             | 41.5 ms | 42.9 ms | 3.16 ms | **3.11 ms** |
 | MSM buckets, 1.5 MB × 19      | 7.8 ms  | 7.8 ms  | **1.39 ms** | 1.43 ms |
-| MSM buckets, 6 MB × 16        | 25.7 ms | 28.0 ms | 8.2 ms  | **5.7 ms** |
+| MSM buckets, 6 MB × 16        | 25.7 ms | 28.0 ms | 8.4 ms  | **8.1 ms** |
 | `Vec` pushed to 64 MB         | 22 ms   | 37 ms   | **11 ms** | **11 ms** |
-| `Vec` pushed to 512 MB        | 172 ms  | 336 ms  | **95–116 ms** | 97–204 ms |
+| `Vec` pushed to 512 MB        | 172 ms  | 336 ms  | 92–116 ms | 68–204 ms |
 | Phase burst, barely touched   | 566 µs  | **63 µs** | 2.04 ms | 1.93 ms |
 
 An FFT round allocates a coefficient vector, fills it and frees it. MSM buckets
@@ -74,13 +74,10 @@ What the numbers say:
 - **When buffers are filled, zk-alloc and mimalloc are far ahead of glibc and
   jemalloc** — about 13× on 32–128 MB FFT buffers — because both keep regions
   resident instead of paying the kernel's fault-and-zero cost every round.
-- **Against mimalloc it is mostly a tie.** zk-alloc is ahead on multi-megabyte
-  zeroed buffers, where it lets the kernel zero each huge page just before it is
-  used instead of clearing the whole buffer up front.
-- **jemalloc wins when zeroed buffers are barely touched.** With huge pages, the
-  first write to a page zeroes 2 MB. With THP off, zk-alloc matches jemalloc
-  here (63 µs), but the 6 MB MSM row rises to 25 ms: huge pages are the better
-  trade for a prover.
+- **Against mimalloc it is a tie** on these patterns.
+- **jemalloc and glibc win when zeroed buffers are barely touched.** zk-alloc
+  overwrites a reused buffer when asked for zeroes, touched or not. That is the
+  right trade for the provers below, which fill what they allocate.
 
 Reproduce (one allocator per build, chosen by feature):
 
@@ -117,32 +114,43 @@ cargo run --release --example contention --features bench-global   -- 64 3
 
 ### On a real prover — read this before you expect a speedup
 
-The numbers above isolate the *allocation* cost. A real proof also does a lot of
-arithmetic, and when proving is **compute-bound the allocator is not the
-bottleneck**. Proving a ~2^17 plonky2 circuit (repeated squaring) on a 16-core
-box, best of 6 rounds (measured with 1.0.0, not repeated since):
+A real proof also does a lot of arithmetic, so the gains are far smaller than
+above. `prover-bench/` proves the same statement repeatedly with
+[Plonky3](https://github.com/Plonky3/Plonky3) (BabyBear, Poseidon2, 96 columns)
+and arkworks Groth16 (BN254), on the same laptop with all 12 threads. Median
+proving time over interleaved runs; differences under about 3% are noise:
 
-| Allocator | Prove time | Peak RSS |
-|-----------|-----------:|---------:|
-| glibc     | 7.52 s     | 4.7 GB   |
-| jemalloc  | 7.52 s     | 4.7 GB   |
-| zk-alloc | 7.44 s     | 5.9 GB   |
+| Prover | glibc | jemalloc | mimalloc | zk-alloc |
+|--------|------:|---------:|---------:|---------:|
+| Plonky3, 2^20 rows             | 2659 ms | 2836 ms | 2537 ms | **2500 ms** |
+| Plonky3, 2^18 rows             | 642 ms  | 694 ms  | **619 ms** | **620 ms** |
+| Plonky3, 2^18 rows, THP off    | 632 ms  | 699 ms  | 668 ms  | **612 ms** |
+| Groth16, 2^17 constraints      | 1552 ms | 1450 ms | 1409 ms | **1386 ms** |
 
-All three are within noise. The FFTs and Poseidon hashing dominate; the cache
-hits 73% but saves time that is lost in the arithmetic. zk-alloc holds ~1 GB
-more resident (its cache) for no real gain here.
+What happens underneath, for Plonky3 with 2^20 rows, per proof:
+
+| | glibc | jemalloc | mimalloc | zk-alloc |
+|--|------:|---------:|---------:|---------:|
+| Kernel time (CPU) | 695 ms  | 886 ms  | 385 ms | **245 ms** |
+| Page faults       | 355,000 | 521,000 | 3,300  | **420** |
+| Peak memory       | 1413 MB | 1419 MB | 1466 MB | 1414 MB |
 
 So be honest with yourself about your workload:
 
-- **Allocation/fault-bound** (very large circuits whose buffers dwarf the
-  compute, memory-constrained boxes that are paging, repeated proving of huge
-  FFTs, or a profile that shows real time in page faults / `madvise`): this is
-  where the gains above show up.
-- **Compute-bound** (a typical mid-size proof): expect parity. Use zk-alloc for
-  its arena and witness tooling, not for a speedup that isn't there.
+- **Large proofs** gain the most: about 6% over glibc and 12% over jemalloc at
+  2^20 rows. Against mimalloc the difference is within noise.
+- **Mid-size proofs** are close to parity with glibc and mimalloc, and the cache
+  costs memory: at 2^18 rows zk-alloc peaked at 453 MB against glibc's 357 MB.
+- Raising the cache ceiling above its default did not help in these tests.
 
-Measure your own prover with `stats()` and a profiler before switching. The
-honest default ceiling (below) makes zk-alloc *do no harm* if it doesn't help.
+Measure your own prover before switching:
+
+```sh
+cd prover-bench
+export RUSTFLAGS="-C target-cpu=native"
+cargo run --release -- plonky3 20 3                      # system allocator
+cargo run --release --features zk-alloc -- plonky3 20 3  # or jemalloc, mimalloc
+```
 
 ## Usage
 

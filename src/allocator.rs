@@ -164,7 +164,8 @@ mod tests {
 
     #[test]
     fn alloc_zeroed_clears_locked_pages() {
-        // MADV_DONTNEED, used at this size, fails on locked pages.
+        // Locked pages cannot be dropped with MADV_DONTNEED, so an allocator that
+        // zeroes that way must not rely on it here.
         let layout = Layout::from_size_align(20 * 1024 * 1024, 64).unwrap();
         unsafe {
             let a = ALLOC.alloc(layout);
