@@ -10,7 +10,11 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,6 +33,19 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.79
+      # Dev-dependencies need a newer compiler than the library does.
+      - name: Drop dev-dependencies
+        run: |
+          sed -i '/^\[dev-dependencies\]/,/^$/d; /^\[\[bench\]\]/,/^$/d' Cargo.toml
+          rm -r benches
+      - name: Build the library
+        run: cargo build --lib
+
   sanitizer:
     needs: [test]
     runs-on: ubuntu-latest
@@ -43,3 +60,4 @@ jobs:
         run: >
           cargo +nightly test -Zbuild-std
           --target x86_64-unknown-linux-gnu --test integration --test release_race
+          --test ceiling

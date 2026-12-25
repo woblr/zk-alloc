@@ -63,6 +63,27 @@ pub fn map(len: usize, align: usize) -> *mut u8 {
     p
 }
 
+/// Move the pages of `old` onto the start of the mapping at `new`, replacing it
+/// with one mapping of `new_len` bytes. The bytes past `old_len` read as zero.
+/// `old` is gone afterwards.
+///
+/// Returns false if the kernel refused. `old` is then intact, but whether `new`
+/// is still mapped is unspecified.
+///
+/// # Safety
+/// Both ranges must be whole mappings owned by the caller, must not overlap, and
+/// `new_len >= old_len`. Nothing may reference `new`.
+pub unsafe fn move_into(old: *mut u8, old_len: usize, new: *mut u8, new_len: usize) -> bool {
+    let p = libc::mremap(
+        old as *mut libc::c_void,
+        old_len,
+        new_len,
+        libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+        new as *mut libc::c_void,
+    );
+    p != libc::MAP_FAILED
+}
+
 /// Unmap a region previously returned by [`map`].
 #[inline]
 pub fn unmap(ptr: *mut u8, len: usize) {
@@ -127,6 +148,12 @@ pub fn advise_free(ptr: *mut u8, len: usize) {
     unsafe {
         libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_FREE);
     }
+}
+
+/// Leave a range out of core dumps.
+#[inline]
+pub fn exclude_from_dumps(ptr: *mut u8, len: usize) -> bool {
+    unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTDUMP) == 0 }
 }
 
 /// Lock a range into RAM so sensitive data is never written to swap.

@@ -11,6 +11,8 @@
 //!   across threads, as Pippenger MSM does.
 //! - **mixed_phase**: a burst of large buffers allocated then all freed,
 //!   modelling a proof phase boundary.
+//! - **vec_growth**: a vector pushed to its final size without reserving, as
+//!   witness generation often does.
 //!
 //! Run the system-allocator baseline with the default allocator, then the
 //! zk-alloc numbers by setting it global (see the `zk_alloc_global` cfg at the
@@ -115,5 +117,24 @@ fn mixed_phase(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, fft_rounds, msm_buckets, mixed_phase);
+/// A trace column built by pushing, so it is reallocated at every doubling.
+fn vec_growth(c: &mut Criterion) {
+    let mut group = c.benchmark_group("vec_growth");
+    group.sample_size(10);
+    for mb in [64usize, 512] {
+        let words = mb * 1024 * 1024 / 8;
+        group.bench_with_input(BenchmarkId::from_parameter(mb), &words, |b, &words| {
+            b.iter(|| {
+                let mut v: Vec<u64> = Vec::new();
+                for i in 0..words {
+                    v.push(i as u64);
+                }
+                black_box(&v);
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, fft_rounds, msm_buckets, mixed_phase, vec_growth);
 criterion_main!(benches);

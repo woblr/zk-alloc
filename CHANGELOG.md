@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `SecretBuf` is left out of core dumps (`MADV_DONTDUMP`) and implements `Debug`
+  without revealing its contents.
+
+### Changed
+- Growing a large `Vec` moves its pages with `mremap` instead of copying them
+  when no cached region of the new size is available.
+- Hit and byte counters are kept per shard, so threads reusing small cached
+  regions no longer share a cache line.
+
 ### Fixed
 - **Sharding now works.** Every thread was mapped to the same cache shard, so
   all large allocations contended on one lock. Threads are now spread

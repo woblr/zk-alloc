@@ -1,25 +1,22 @@
 //! Lightweight counters for the large-region cache.
 //!
-//! These are plain relaxed atomics — they exist to answer "is the cache
-//! actually being reused?" during tuning, not to be a precise accounting
-//! system. Reading them never blocks an allocation.
+//! They exist to answer "is the cache actually being reused?" during tuning, not
+//! to be a precise accounting system. Events that already cost a syscall are
+//! counted in the global atomics here; hits and cached bytes are counted per
+//! shard in [`crate::cache`], so the fast path shares no counter.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) struct Counters {
-    pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub mapped: AtomicU64,
     pub unmapped: AtomicU64,
-    pub cached_bytes: AtomicUsize,
 }
 
 pub(crate) static STATS: Counters = Counters {
-    hits: AtomicU64::new(0),
     misses: AtomicU64::new(0),
     mapped: AtomicU64::new(0),
     unmapped: AtomicU64::new(0),
-    cached_bytes: AtomicUsize::new(0),
 };
 
 /// A snapshot of large-region cache activity.
@@ -51,14 +48,16 @@ impl Stats {
     }
 }
 
-/// Read the current cache counters.
+/// Read the current cache counters. Briefly locks each cache shard in turn, so
+/// call it between phases rather than in a hot loop.
 #[must_use]
 pub fn stats() -> Stats {
+    let (cache_hits, bytes_cached) = crate::cache::totals();
     Stats {
-        cache_hits: STATS.hits.load(Relaxed),
+        cache_hits,
         cache_misses: STATS.misses.load(Relaxed),
         regions_mapped: STATS.mapped.load(Relaxed),
         regions_unmapped: STATS.unmapped.load(Relaxed),
-        bytes_cached: STATS.cached_bytes.load(Relaxed),
+        bytes_cached,
     }
 }
