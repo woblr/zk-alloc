@@ -33,6 +33,24 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features
 
+  provers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: prover-bench
+        run: cargo build --release --features zk-alloc
+      # Each run verifies its last proof. The small ceiling forces eviction.
+      - name: Prove
+        working-directory: prover-bench
+        run: |
+          for bytes in 1073741824 16777216 0; do
+            export ZK_ALLOC_CACHE_BYTES=$bytes
+            target/release/prover-bench plonky3 15 3
+            target/release/prover-bench groth16 13 3
+          done
+
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -61,3 +79,4 @@ jobs:
           cargo +nightly test -Zbuild-std
           --target x86_64-unknown-linux-gnu --test integration --test release_race
           --test ceiling
+          --test phase_change

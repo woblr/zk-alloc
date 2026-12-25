@@ -34,6 +34,8 @@ zk-alloc keeps them instead.
   the host's THP must be enabled (`madvise` or `always` in
   `/sys/kernel/mm/transparent_hugepage/enabled`); where it is disabled — some
   VMs and containers — this is simply a no-op, not an error.
+- **The cache follows the working set.** When it is full, sizes that are no
+  longer used are evicted to make room for the ones that are.
 - **Growing a buffer moves pages instead of copying them.** When a large `Vec`
   outgrows its size class and no warm region of the next one is cached, the
   pages are remapped with `mremap`, and only the added tail is faulted in.

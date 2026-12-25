@@ -7,7 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `prover-bench/`: Plonky3 and Groth16 under each allocator.
+- `prover-bench/`: Plonky3 and Groth16 under each allocator. CI proves and
+  verifies with both on top of zk-alloc.
 - `SecretBuf` is left out of core dumps (`MADV_DONTDUMP`) and implements `Debug`
   without revealing its contents.
 
@@ -22,6 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   regions no longer share a cache line.
 
 ### Fixed
+- **A full cache follows the program to new buffer sizes.** Regions of sizes no
+  longer in use used to occupy it for good, so once the ceiling was reached,
+  later phases could go uncached. They are now evicted to make room.
 - **A forked child no longer deadlocks** on its first large allocation when
   another thread of the parent was using the cache at the time of the `fork`.
 - **Sharding now works.** Every thread was mapped to the same cache shard, so

@@ -18,6 +18,15 @@
 //! lands in the freeing thread's shard, and a thread whose own shard is empty
 //! takes a region from another shard before it asks the kernel for a new one.
 //!
+//! ## Eviction
+//!
+//! A full cache turns freed regions away, which is right while everything in it
+//! is still being used: evicting would only trade one useful region for another.
+//! But when a program moves on to other sizes, the old ones must not occupy the
+//! cache for good. Each time a region is turned away the clock [`TURNED_AWAY`]
+//! ticks, and size classes a shard has not been given for [`STALE_AFTER`] ticks are
+//! evicted to make room.
+//!
 //! ## Classification
 //!
 //! `dealloc` is handed the original `Layout`, so the size class is recomputed
@@ -45,8 +54,17 @@ struct FreeNode {
     total: usize,
 }
 
+/// The cached regions of one size class in one shard.
+#[derive(Clone, Copy)]
+struct FreeList {
+    head: *mut FreeNode,
+    /// When a region was last added, by the [`TURNED_AWAY`] clock. Taking one is
+    /// not recorded: a region in use comes back, and is recorded then.
+    last_used: usize,
+}
+
 struct ShardCache {
-    heads: [*mut FreeNode; MAX_CLASSES],
+    lists: [FreeList; MAX_CLASSES],
     /// Bytes on this shard's lists.
     bytes: usize,
     /// This shard's share of the cache ceiling, already counted in [`RESERVED`].
@@ -60,6 +78,37 @@ struct ShardCache {
 /// Sum of every shard's `reserved`. Never stays above the cache ceiling.
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
 
+/// How often the full cache has turned a region away. Every cached free reads
+/// this, so it gets a cache line that is not written otherwise.
+#[repr(align(128))]
+struct Clock(AtomicUsize);
+static TURNED_AWAY: Clock = Clock(AtomicUsize::new(0));
+
+/// How many regions must be turned away before an unused class counts as stale.
+/// Long enough that a prover comes back to the sizes it still uses.
+const STALE_AFTER: usize = 32;
+
+impl ShardCache {
+    /// Unlink a region of class `index` and return it with its size, or null and
+    /// 0. Gives back all of the shard's reservation beyond `slack` unused bytes.
+    fn detach(&mut self, index: usize, slack: usize) -> (*mut u8, usize) {
+        let head = self.lists[index].head;
+        if head.is_null() {
+            return (ptr::null_mut(), 0);
+        }
+        // SAFETY: `head` is a region we cached, large enough to hold a FreeNode.
+        let (next, total) = unsafe { ((*head).next, (*head).total) };
+        self.lists[index].head = next;
+        self.bytes -= total;
+        let excess = (self.reserved - self.bytes).saturating_sub(slack);
+        if excess > 0 {
+            self.reserved -= excess;
+            RESERVED.fetch_sub(excess, Relaxed);
+        }
+        (head as *mut u8, total)
+    }
+}
+
 // The raw pointers only ever name regions this allocator owns, and every access
 // goes through the shard mutex, so sharing across threads is sound.
 unsafe impl Send for ShardCache {}
@@ -72,7 +121,10 @@ struct Shard(Mutex<ShardCache>);
 impl Shard {
     const fn new() -> Self {
         Shard(Mutex::new(ShardCache {
-            heads: [ptr::null_mut(); MAX_CLASSES],
+            lists: [FreeList {
+                head: ptr::null_mut(),
+                last_used: 0,
+            }; MAX_CLASSES],
             bytes: 0,
             reserved: 0,
             hits: 0,
@@ -94,21 +146,30 @@ impl Shard {
     }
 
     fn take(mut cache: MutexGuard<'_, ShardCache>, index: usize) -> *mut u8 {
-        let head = cache.heads[index];
-        if head.is_null() {
-            return ptr::null_mut();
+        let (region, _) = cache.detach(index, max_slack());
+        if !region.is_null() {
+            cache.hits += 1;
         }
-        // SAFETY: `head` is a region we cached, large enough to hold a FreeNode.
-        let (next, total) = unsafe { ((*head).next, (*head).total) };
-        cache.heads[index] = next;
-        cache.hits += 1;
-        cache.bytes -= total;
-        let excess = (cache.reserved - cache.bytes).saturating_sub(max_slack());
-        if excess > 0 {
-            cache.reserved -= excess;
-            RESERVED.fetch_sub(excess, Relaxed);
-        }
-        head as *mut u8
+        region
+    }
+
+    /// Unmap one region of a stale class. Returns its size, or 0 if the shard
+    /// has none or is busy.
+    fn evict_stale(&self, now: usize) -> usize {
+        let mut cache = match self.0.try_lock() {
+            Ok(cache) => cache,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return 0,
+        };
+        let stale = cache.lists.iter().position(|list| {
+            !list.head.is_null() && now.saturating_sub(list.last_used) >= STALE_AFTER
+        });
+        let Some(index) = stale else { return 0 };
+        let (region, total) = cache.detach(index, 0);
+        drop(cache);
+        sys::unmap(region, total);
+        STATS.unmapped.fetch_add(1, Relaxed);
+        total
     }
 
     /// Cache a region. Returns false, leaving the region with the caller, if
@@ -129,10 +190,11 @@ impl Shard {
         cache.bytes += total;
         // SAFETY: `region` is ours and at least `total` (>= a FreeNode) bytes.
         unsafe {
-            (*node).next = cache.heads[index];
+            (*node).next = cache.lists[index].head;
             (*node).total = total;
         }
-        cache.heads[index] = node;
+        cache.lists[index].head = node;
+        cache.lists[index].last_used = TURNED_AWAY.0.load(Relaxed);
         true
     }
 
@@ -143,8 +205,8 @@ impl Shard {
     fn soften(&self) -> usize {
         let cache = lock(&self.0);
         let mut bytes = 0usize;
-        for &head in cache.heads.iter() {
-            let mut node = head;
+        for list in cache.lists.iter() {
+            let mut node = list.head;
             while !node.is_null() {
                 // SAFETY: cached region we own; read link/size before advising.
                 let (next, total) = unsafe { ((*node).next, (*node).total) };
@@ -168,11 +230,11 @@ impl Shard {
     fn drain(&self) -> usize {
         let mut cache = lock(&self.0);
         let mut freed = 0usize;
-        for head in cache.heads.iter_mut() {
+        for list in cache.lists.iter_mut() {
             // Null the slot before walking the list so that a panic inside
             // `unmap` leaves the shard in a consistent empty state rather than
             // holding a dangling pointer to already-freed memory.
-            let mut node = std::mem::replace(head, ptr::null_mut());
+            let mut node = std::mem::replace(&mut list.head, ptr::null_mut());
             while !node.is_null() {
                 // SAFETY: cached region; read its size and link before unmapping.
                 let (next, total) = unsafe { ((*node).next, (*node).total) };
@@ -289,6 +351,25 @@ fn take_cached(index: usize) -> *mut u8 {
         .unwrap_or(ptr::null_mut())
 }
 
+/// Evict stale regions until at least `wanted` bytes are free, looking in this
+/// thread's shard first. Returns false if there were not enough.
+#[cold]
+fn make_room(wanted: usize) -> bool {
+    let now = TURNED_AWAY.0.fetch_add(1, Relaxed) + 1;
+    let (own, n) = (shard_index(), num_shards());
+    let mut freed = 0;
+    for i in 0..n {
+        let shard = &SHARDS[(own + i) & (n - 1)];
+        while freed < wanted {
+            match shard.evict_stale(now) {
+                0 => break,
+                total => freed += total,
+            }
+        }
+    }
+    freed >= wanted
+}
+
 /// Serve a large request (`size >= LARGE_THRESHOLD`), reusing a cached region
 /// when one of the right class is available. Returns null on OOM.
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
@@ -367,13 +448,21 @@ pub unsafe fn grow(ptr: *mut u8, old_size: usize, new_size: usize, align: usize)
 }
 
 /// Return a large region. Caches it for reuse unless that would push the cache
-/// past its byte ceiling, in which case the pages go back to the kernel.
+/// past its byte ceiling and nothing stale can make room, in which case the
+/// pages go back to the kernel.
 pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
     let class = class_of(size);
 
     let cacheable = class.total <= CACHE_MAX_REGION && align <= HUGE_PAGE;
-    if cacheable && SHARDS[shard_index()].push(class.index, ptr, class.total) {
-        return;
+    if cacheable {
+        let shard = &SHARDS[shard_index()];
+        if shard.push(class.index, ptr, class.total)
+            || (class.total <= cache_ceiling()
+                && make_room(class.total)
+                && shard.push(class.index, ptr, class.total))
+        {
+            return;
+        }
     }
     sys::unmap(ptr, class.total);
     STATS.unmapped.fetch_add(1, Relaxed);
