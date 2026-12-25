@@ -12,6 +12,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::cache;
 use crate::config::{HUGE_PAGE, PAGE};
 use crate::error::MapFailed;
 use crate::sys;
@@ -32,7 +33,7 @@ impl Arena {
     /// Reserve an arena of at least `bytes`, rounded up to a huge-page boundary.
     pub fn with_capacity(bytes: usize) -> Result<Self, MapFailed> {
         let capacity = round_up(bytes.max(PAGE), HUGE_PAGE).ok_or(MapFailed { bytes })?;
-        let base = sys::map(capacity, HUGE_PAGE);
+        let base = cache::map(capacity, HUGE_PAGE);
         if base.is_null() {
             return Err(MapFailed { bytes: capacity });
         }

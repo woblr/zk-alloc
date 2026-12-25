@@ -48,9 +48,9 @@
 //!
 //! ## Observability and tuning
 //!
-//! [`stats`] reports the cache hit rate. The cache holds up to `min(RAM/8,
-//! 1 GiB)` by default (conservative, so it does no harm on workloads it cannot
-//! help); override with the `ZK_ALLOC_CACHE_BYTES` environment variable, and
+//! [`stats`] reports the cache hit rate. The cache holds up to an eighth
+//! of the memory available to the process, and at most 1 GiB, by default
+//! (conservative, so it does no harm on workloads it cannot help); override with the `ZK_ALLOC_CACHE_BYTES` environment variable, and
 //! call [`release_cache`] to hand the cached address space back between
 //! unrelated jobs.
 //!

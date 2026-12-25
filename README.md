@@ -209,8 +209,10 @@ lives in registers and on the stack, beyond its reach.
 
 ## Tuning
 
-- The cache holds up to **`min(RAM/8, 1 GiB)`** by default — deliberately
-  conservative so it never balloons RSS on a workload it doesn't help. Override
+- The cache holds up to **an eighth of the available memory, at most 1 GiB**, by
+  default — deliberately conservative so it never balloons RSS on a workload it
+  doesn't help. In a container or systemd unit, "available" is its memory limit
+  (cgroup v1 or v2). Override
   with `ZK_ALLOC_CACHE_BYTES` (in bytes); raise it when proving is genuinely
   allocation-bound and you have the memory. This is the lever between proving
   speed (a bigger cache stays warmer) and resident footprint.
@@ -222,7 +224,9 @@ lives in registers and on the stack, beyond its reach.
 
 ## Memory footprint
 
-zk-alloc trades resident memory for speed: a warm cache *is* held memory. If
+zk-alloc trades resident memory for speed: a warm cache *is* held memory. If the
+kernel refuses an allocation, the whole cache is released before the allocation
+is allowed to fail. If
 you are memory-bound rather than latency-bound, lower `ZK_ALLOC_CACHE_BYTES`,
 or call `soften_cache()` / `release_cache()` when a prover goes idle.
 

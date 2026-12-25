@@ -79,4 +79,4 @@ jobs:
           cargo +nightly test -Zbuild-std
           --target x86_64-unknown-linux-gnu --test integration --test release_race
           --test ceiling
-          --test phase_change
+          --test phase_change --test stress
