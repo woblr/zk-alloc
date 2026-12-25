@@ -143,7 +143,11 @@ So be honest with yourself about your workload:
   2^20 rows. Against mimalloc the difference is within noise.
 - **Mid-size proofs** are close to parity with glibc and mimalloc, and the cache
   costs memory: at 2^18 rows zk-alloc peaked at 453 MB against glibc's 357 MB.
-- Raising the cache ceiling above its default did not help in these tests.
+- **The ceiling trades memory for robustness.** On this 16 GB machine, with
+  huge pages on, `ZK_ALLOC_CACHE_BYTES=268435456` (256 MiB) proved as fast as the
+  default 1 GiB, and brought the peak at 2^18 rows down to glibc's 358 MB. With
+  huge pages off it caused 8× the page faults and twice the kernel time.
+  Ceilings above the default did not help.
 
 Measure your own prover before switching:
 
