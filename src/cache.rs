@@ -132,21 +132,25 @@ impl Shard {
     }
 
     fn pop(&self, index: usize) -> *mut u8 {
-        Self::take(lock(&self.0), index)
+        let slack = max_slack();
+        Self::take(lock(&self.0), index, slack)
     }
 
     /// [`pop`](Self::pop) for a thread that does not own this shard: gives up
     /// instead of waiting when the shard is busy.
     fn steal(&self, index: usize) -> *mut u8 {
+        let slack = max_slack();
         match self.0.try_lock() {
-            Ok(cache) => Self::take(cache, index),
-            Err(TryLockError::Poisoned(p)) => Self::take(p.into_inner(), index),
+            Ok(cache) => Self::take(cache, index, slack),
+            Err(TryLockError::Poisoned(p)) => Self::take(p.into_inner(), index, slack),
             Err(TryLockError::WouldBlock) => ptr::null_mut(),
         }
     }
 
-    fn take(mut cache: MutexGuard<'_, ShardCache>, index: usize) -> *mut u8 {
-        let (region, _) = cache.detach(index, max_slack());
+    /// `slack` is passed in because working it out can allocate, which must not
+    /// happen with a shard locked.
+    fn take(mut cache: MutexGuard<'_, ShardCache>, index: usize, slack: usize) -> *mut u8 {
+        let (region, _) = cache.detach(index, slack);
         if !region.is_null() {
             cache.hits += 1;
         }
@@ -177,11 +181,12 @@ impl Shard {
     #[must_use]
     fn push(&self, index: usize, region: *mut u8, total: usize) -> bool {
         let node = region as *mut FreeNode;
+        let ceiling = cache_ceiling(); // Can allocate, so before locking.
         let mut cache = lock(&self.0);
         let needed = (cache.bytes + total).saturating_sub(cache.reserved);
         if needed > 0 {
             let before = RESERVED.fetch_add(needed, Relaxed);
-            if before.saturating_add(needed) > cache_ceiling() {
+            if before.saturating_add(needed) > ceiling {
                 RESERVED.fetch_sub(needed, Relaxed);
                 return false;
             }
@@ -445,6 +450,41 @@ pub unsafe fn grow(ptr: *mut u8, old_size: usize, new_size: usize, align: usize)
     ptr::copy_nonoverlapping(ptr, new_ptr, old_size);
     dealloc(ptr, old_size, align);
     new_ptr
+}
+
+/// Shrink a large allocation into a smaller size class of the large path.
+/// Returns null if it could not, in which case the allocation is untouched.
+///
+/// Like in [`grow`], a warm region of the new class is preferred. Otherwise, if
+/// most of the region is kept, the tail is unmapped and the rest stays where it
+/// is, so nothing is copied or faulted in. That costs the cache a warm region of
+/// the old class, so when less is kept, copying is the better trade.
+///
+/// # Safety
+/// `ptr` must be a live allocation from this module of `old_size` bytes and
+/// alignment `align`, and `new_size` must be of a smaller class.
+pub unsafe fn shrink(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    let (old, new) = (class_of(old_size), class_of(new_size));
+    let ra = region_align(new.total);
+    let trim = || sys::trim(ptr, old.total, new.total);
+
+    let mut target = ptr::null_mut();
+    if new.total <= CACHE_MAX_REGION && align <= ra {
+        target = take_cached(new.index);
+    }
+    if target.is_null() {
+        if new.total > old.total / 2 && trim() {
+            return ptr;
+        }
+        target = map_fresh(new.total, align.max(ra));
+    }
+    if target.is_null() {
+        // Out of memory, but giving some back should still work.
+        return if trim() { ptr } else { target };
+    }
+    ptr::copy_nonoverlapping(ptr, target, new_size);
+    dealloc(ptr, old_size, align);
+    target
 }
 
 /// Return a large region. Caches it for reuse unless that would push the cache
