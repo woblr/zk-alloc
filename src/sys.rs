@@ -4,11 +4,11 @@
 //! live in the callers; this module just makes the syscalls safe to call and
 //! reports failure as a null pointer or a `bool` rather than an errno.
 
-use crate::config::{HUGE_PAGE, PAGE};
+use crate::config::{page_size, HUGE_PAGE, PAGE};
 
 /// Map `len` bytes of fresh anonymous memory aligned to `align`.
 ///
-/// `align` must be a power of two. For `align <= PAGE` the kernel's own
+/// `align` must be a power of two. Up to the page size, the kernel's own
 /// page-alignment is enough and we map exactly `len`. For larger alignment we
 /// over-map, carve out an aligned window, and unmap the slack — the standard
 /// trick, since `mmap` only promises page alignment.
@@ -22,9 +22,15 @@ pub fn map(len: usize, align: usize) -> *mut u8 {
     debug_assert!(align.is_power_of_two());
     debug_assert!(len % PAGE == 0);
 
-    if align <= PAGE {
+    if align <= page_size() {
         return raw_map(len);
     }
+
+    // The slack is trimmed at `aligned + len`, which must be a page boundary.
+    let len = match round_up(len, page_size()) {
+        Some(v) => v,
+        None => return std::ptr::null_mut(),
+    };
 
     // Over-map by one alignment so an aligned start is guaranteed to fit.
     // Use checked arithmetic: if len + align would wrap, the request is
@@ -103,11 +109,13 @@ fn advise_hugepage(ptr: *mut u8, len: usize) {
 /// Drop a range's physical pages now. Subsequent reads of anonymous private
 /// memory return zero-fill-on-demand, so this is a cheap lazy re-zero: pages the
 /// caller never touches are never faulted, unlike an eager memset.
+///
+/// Returns false if the kernel refused, in which case the old contents may
+/// still be there.
 #[inline]
-pub fn advise_dontneed(ptr: *mut u8, len: usize) {
-    unsafe {
-        libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED);
-    }
+#[must_use]
+pub fn advise_dontneed(ptr: *mut u8, len: usize) -> bool {
+    unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) == 0 }
 }
 
 /// Hint that a cached region's pages may be reclaimed under memory pressure,
@@ -139,10 +147,11 @@ pub fn protect_none(ptr: *mut u8, len: usize) -> bool {
     unsafe { libc::mprotect(ptr as *mut libc::c_void, len, libc::PROT_NONE) == 0 }
 }
 
-/// Round `value` up to the nearest multiple of `to` (which must be a power of two).
+/// Round `value` up to the nearest multiple of `to` (which must be a power of
+/// two), or `None` if that does not fit in a `usize`.
 #[inline]
-pub(crate) fn round_up(value: usize, to: usize) -> usize {
-    (value + to - 1) & !(to - 1)
+pub(crate) fn round_up(value: usize, to: usize) -> Option<usize> {
+    Some(value.checked_add(to - 1)? & !(to - 1))
 }
 
 /// Overwrite `len` bytes at `ptr` with zero in a way the compiler may not elide.

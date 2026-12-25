@@ -4,6 +4,25 @@ All notable changes to `zk-alloc` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Sharding now works.** Every thread was mapped to the same cache shard, so
+  all large allocations contended on one lock. Threads are now spread
+  round-robin, and a thread whose shard is empty takes a cached region from
+  another shard before mapping a new one.
+- `alloc_zeroed` could return stale data when `MADV_DONTNEED` failed, as it does
+  on locked pages (`mlockall`). It now falls back to writing zeroes.
+- `release_cache()` racing with other threads could wrap the cached-bytes
+  counter and permanently disable caching.
+- `SecretBuf::new` and `Arena::with_capacity` return an error for lengths that
+  overflow; `SecretBuf` previously could wrap to a tiny mapping.
+- `SecretBuf::new` returns an error if its guard pages cannot be installed,
+  instead of silently continuing without them in release builds.
+- `SecretBuf` and `soften_cache()` use the kernel's real page size, for aarch64
+  kernels with 16 or 64 KiB pages.
+- The crate compiles again.
+
 ## [1.0.0] - 2026-06-08
 
 A ground-up rewrite. The 0.2 line was a three-arena bump allocator that never

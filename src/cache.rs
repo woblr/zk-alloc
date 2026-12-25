@@ -14,9 +14,9 @@
 //! allocator and cannot call back into itself for bookkeeping.
 //!
 //! The lists are split across [`num_shards`] shards, picked per thread, so
-//! concurrent provers rarely contend. Regions are fungible: a buffer freed on
-//! one thread can be reused on any other, so a foreign free just lands in the
-//! freeing thread's shard with no cross-thread handoff machinery.
+//! concurrent provers rarely contend. Regions are fungible: a foreign free just
+//! lands in the freeing thread's shard, and a thread whose own shard is empty
+//! takes a region from another shard before it asks the kernel for a new one.
 //!
 //! ## Classification
 //!
@@ -25,12 +25,13 @@
 //! global address table. A request below [`LARGE_THRESHOLD`] never reaches this
 //! module; it goes to the system allocator.
 
+use std::cell::Cell;
 use std::ptr;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use crate::config::{
-    cache_ceiling, num_shards, CACHE_MAX_REGION, HUGE_PAGE, MAX_CLASSES, MAX_SHARDS,
+    cache_ceiling, num_shards, page_size, CACHE_MAX_REGION, HUGE_PAGE, MAX_CLASSES, MAX_SHARDS,
 };
 use crate::size_class::{class_of, region_align};
 use crate::stats::STATS;
@@ -62,7 +63,20 @@ impl Shard {
     }
 
     fn pop(&self, index: usize) -> *mut u8 {
-        let mut cache = lock(&self.0);
+        Self::take(lock(&self.0), index)
+    }
+
+    /// [`pop`](Self::pop) for a thread that does not own this shard: gives up
+    /// instead of waiting when the shard is busy.
+    fn steal(&self, index: usize) -> *mut u8 {
+        match self.0.try_lock() {
+            Ok(cache) => Self::take(cache, index),
+            Err(TryLockError::Poisoned(p)) => Self::take(p.into_inner(), index),
+            Err(TryLockError::WouldBlock) => ptr::null_mut(),
+        }
+    }
+
+    fn take(mut cache: MutexGuard<'_, ShardCache>, index: usize) -> *mut u8 {
         let head = cache.heads[index];
         if head.is_null() {
             return ptr::null_mut();
@@ -99,8 +113,8 @@ impl Shard {
                 // by the kernel. If the kernel zero-fills that page, the next
                 // pop() would read a null `next` pointer and silently truncate the
                 // free list, leaking every region below the reclaimed node.
-                let data = (node as *mut u8).wrapping_add(crate::config::PAGE);
-                let data_len = total.saturating_sub(crate::config::PAGE);
+                let data = (node as *mut u8).wrapping_add(page_size());
+                let data_len = total.saturating_sub(page_size());
                 if data_len > 0 {
                     sys::advise_free(data, data_len);
                 }
@@ -138,17 +152,42 @@ static SHARDS: [Shard; MAX_SHARDS] = [const { Shard::new() }; MAX_SHARDS];
 /// Ignore mutex poisoning: a panic while holding a shard lock must not wedge the
 /// global allocator, and the cache invariants survive an unwind.
 #[inline]
-fn lock(m: &Mutex<ShardCache>) -> std::sync::MutexGuard<'_, ShardCache> {
+fn lock(m: &Mutex<ShardCache>) -> MutexGuard<'_, ShardCache> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Pick this thread's shard from the address of a thread-local anchor — unique
-/// per thread, costs no allocation, and never re-enters the allocator.
+/// This thread's shard index. Threads are numbered round-robin on first use, so
+/// they spread evenly. (A thread-local's *address* does not work as an id: thread
+/// stacks are mapped at a fixed stride, so its low bits match in every thread.)
+///
+/// The thread-local is const-initialized and has no destructor, so reading it
+/// never allocates and stays valid during thread teardown.
 #[inline]
-fn shard() -> &'static Shard {
-    thread_local!(static ANCHOR: u8 = const { 0 });
-    let id = ANCHOR.with(|a| a as *const u8 as usize);
-    &SHARDS[(id >> 6) & (num_shards() - 1)]
+fn shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static ID: Cell<usize> = const { Cell::new(usize::MAX) });
+    let id = ID.with(|id| {
+        if id.get() == usize::MAX {
+            id.set(NEXT.fetch_add(1, Relaxed) % MAX_SHARDS);
+        }
+        id.get()
+    });
+    id & (num_shards() - 1)
+}
+
+/// Take a cached region of class `index`: from this thread's shard if it has
+/// one, otherwise from any other shard that is not busy. Null if none is found.
+fn take_cached(index: usize) -> *mut u8 {
+    let own = shard_index();
+    let region = SHARDS[own].pop(index);
+    if !region.is_null() {
+        return region;
+    }
+    let n = num_shards();
+    (1..n)
+        .map(|i| SHARDS[(own + i) & (n - 1)].steal(index))
+        .find(|r| !r.is_null())
+        .unwrap_or(ptr::null_mut())
 }
 
 /// Serve a large request (`size >= LARGE_THRESHOLD`), reusing a cached region
@@ -166,8 +205,11 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
 /// would otherwise leave a custom allocator badly behind.
 pub fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     let (ptr, reused) = acquire(size, align);
-    if !ptr.is_null() && reused {
-        sys::advise_dontneed(ptr, class_of(size).total);
+    if !ptr.is_null() && reused && !sys::advise_dontneed(ptr, class_of(size).total) {
+        // The kernel refuses to drop locked pages (a process under `mlockall`,
+        // say). The caller was promised zeroes, so write them.
+        // SAFETY: the region is ours and spans at least `size` bytes.
+        unsafe { ptr::write_bytes(ptr, 0, size) };
     }
     ptr
 }
@@ -186,7 +228,7 @@ fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     // A pooled region of this class is exactly `ra`-aligned, so it can only
     // satisfy requests whose alignment it already meets.
     if align <= ra {
-        let region = shard().pop(class.index);
+        let region = take_cached(class.index);
         if !region.is_null() {
             STATS.hits.fetch_add(1, Relaxed);
             STATS.cached_bytes.fetch_sub(class.total, Relaxed);
@@ -208,11 +250,14 @@ pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
         return;
     }
 
-    // Soft ceiling: a slight overshoot across racing threads is fine.
-    if STATS.cached_bytes.load(Relaxed) + class.total <= cache_ceiling() {
-        shard().push(class.index, ptr, class.total);
-        STATS.cached_bytes.fetch_add(class.total, Relaxed);
+    // Count the bytes before the region becomes visible to other threads. Every
+    // subtraction then follows the matching addition, so the counter can never
+    // wrap below zero (which would disable caching for good).
+    let before = STATS.cached_bytes.fetch_add(class.total, Relaxed);
+    if before.saturating_add(class.total) <= cache_ceiling() {
+        SHARDS[shard_index()].push(class.index, ptr, class.total);
     } else {
+        STATS.cached_bytes.fetch_sub(class.total, Relaxed);
         sys::unmap(ptr, class.total);
         STATS.unmapped.fetch_add(1, Relaxed);
     }
@@ -238,11 +283,10 @@ pub fn release_all() -> usize {
     for shard in SHARDS.iter().take(n) {
         freed += shard.drain();
     }
-    // Store zero directly: all shards are now empty so the true value is 0.
-    // A fetch_sub(load()) pair would be a TOCTOU race — another thread could
-    // change cached_bytes between the load and the subtract, causing underflow
-    // to usize::MAX and permanently corrupting the ceiling check in dealloc.
-    STATS.cached_bytes.store(0, Relaxed);
+    // Subtract exactly what was drained. Storing zero would be wrong: another
+    // thread may have cached a region in an already-drained shard, and taking
+    // that region back out would then wrap the counter.
+    STATS.cached_bytes.fetch_sub(freed, Relaxed);
     freed
 }
 
@@ -256,4 +300,19 @@ pub fn soften_all() -> usize {
 /// Total bytes currently parked in the cache.
 pub fn cached_bytes() -> usize {
     STATS.cached_bytes.load(Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_spread_over_shards() {
+        // Other tests take thread ids too, so allow for some collisions.
+        let n = num_shards();
+        let handles: Vec<_> = (0..n).map(|_| std::thread::spawn(shard_index)).collect();
+        let used: std::collections::HashSet<_> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(used.len() * 2 >= n, "{} of {n} shards used", used.len());
+    }
 }
