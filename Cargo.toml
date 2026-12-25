@@ -1,6 +1,6 @@
 [package]
 name = "zk-alloc"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.79"
 authors = ["woblr <woblorwon@gmail.com>"]
@@ -9,7 +9,6 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/woblr/zk-alloc"
 homepage = "https://github.com/woblr/zk-alloc"
-documentation = "https://docs.rs/zk-alloc"
 keywords = ["allocator", "zkp", "cryptography", "performance", "memory"]
 categories = ["memory-management", "cryptography"]
 exclude = ["prover-bench/", ".github/", "benches/", "tests/"]
