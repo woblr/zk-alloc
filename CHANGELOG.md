@@ -4,7 +4,10 @@ All notable changes to `zk-alloc` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-25
+
+Fixes several serious bugs in 1.0.0, including memory safety ones; upgrading is
+recommended. The public API only grows.
 
 ### Added
 - Safe `Arena` API: `alloc_slice` and `alloc_slice_with` return initialized
@@ -44,12 +47,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `release_cache()` racing with other threads could wrap the cached-bytes
   counter and permanently disable caching.
 - `SecretBuf::new` and `Arena::with_capacity` return an error for lengths that
-  overflow; `SecretBuf` previously could wrap to a tiny mapping.
+  overflow. `SecretBuf` could wrap to a tiny mapping and then allow access out of
+  bounds from safe code.
 - `SecretBuf::new` returns an error if its guard pages cannot be installed,
   instead of silently continuing without them in release builds.
 - `SecretBuf` and `soften_cache()` use the kernel's real page size, for aarch64
   kernels with 16 or 64 KiB pages.
-- The crate compiles again.
+- The crate compiles again. The last commits of 1.0.0 did not.
 
 ## [1.0.0] - 2026-06-08
 

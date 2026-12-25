@@ -159,6 +159,17 @@ cargo run --release -- plonky3 20 3                      # system allocator
 cargo run --release --features zk-alloc -- plonky3 20 3  # or jemalloc, mimalloc
 ```
 
+## Installation
+
+```toml
+[dependencies]
+zk-alloc = { git = "https://github.com/woblr/zk-alloc", tag = "v1.1.0" }
+```
+
+This project is not on crates.io. The crate published there as `zk-alloc` is a
+different allocator for provers by another author, so `cargo add zk-alloc` does
+not install this one.
+
 ## Usage
 
 ### As a global allocator
