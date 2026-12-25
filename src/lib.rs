@@ -104,3 +104,8 @@ pub fn soften_cache() -> usize {
 pub fn cached_bytes() -> usize {
     cache::cached_bytes()
 }
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;

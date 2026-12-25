@@ -10,6 +10,7 @@
 //! The backing region is one huge-page-advised mapping, so the arena's bytes
 //! enjoy the same reduced TLB pressure as the large cache.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
@@ -86,7 +87,80 @@ impl Arena {
         }
     }
 
+    /// Allocate a slice of `len` copies of `value`. Returns `None` when the arena
+    /// is full.
+    ///
+    /// The slice borrows the arena, so the compiler rejects any use of it after
+    /// [`clear`](Self::clear):
+    ///
+    /// ```compile_fail,E0502
+    /// # let mut arena = zk_alloc::Arena::with_capacity(4096).unwrap();
+    /// let scratch = arena.alloc_slice(8, 0u64).unwrap();
+    /// arena.clear();
+    /// scratch[0] = 1;
+    /// ```
+    #[inline]
+    pub fn alloc_slice<T: Copy>(&self, len: usize, value: T) -> Option<&mut [T]> {
+        self.alloc_slice_with(len, |_| value)
+    }
+
+    /// Allocate a slice of `len` values, the one at index `i` being `init(i)`.
+    /// Returns `None`, without calling `init`, when the arena is full.
+    ///
+    /// `T` has to be `Copy` because the arena never runs destructors.
+    // Each call returns memory that no other call does, so the exclusive borrows
+    // never overlap.
+    #[allow(clippy::mut_from_ref)]
+    pub fn alloc_slice_with<T: Copy>(
+        &self,
+        len: usize,
+        mut init: impl FnMut(usize) -> T,
+    ) -> Option<&mut [T]> {
+        let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+        let data = if bytes == 0 {
+            // No memory needed: the slice is empty or `T` is zero-sized.
+            NonNull::<T>::dangling().as_ptr()
+        } else {
+            self.alloc(bytes, std::mem::align_of::<T>()) as *mut T
+        };
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: `data` is aligned, valid for `len` values and handed out only
+        // once. The slice is created after every value is initialized. It cannot
+        // outlive the memory: `clear` and dropping the arena need it to be
+        // unborrowed, and callers of the unsafe `reset` promise as much.
+        unsafe {
+            for i in 0..len {
+                data.add(i).write(init(i));
+            }
+            Some(std::slice::from_raw_parts_mut(data, len))
+        }
+    }
+
+    /// Free every allocation at once. O(1).
+    ///
+    /// The safe counterpart of [`reset`](Self::reset): exclusive access proves
+    /// that no slice is still borrowed. Raw pointers obtained from
+    /// [`alloc`](Self::alloc) are invalidated as well.
+    #[inline]
+    pub fn clear(&mut self) {
+        // SAFETY: `&mut self` rules out live slices and concurrent use.
+        unsafe { self.reset() }
+    }
+
+    /// Like [`clear`](Self::clear), but wipes the used bytes first, for arenas
+    /// that held secret data.
+    #[inline]
+    pub fn secure_clear(&mut self) {
+        // SAFETY: as in `clear`.
+        unsafe { self.secure_reset() }
+    }
+
     /// Drop every allocation at once by rewinding the cursor. O(1).
+    ///
+    /// Takes `&self`, for arenas shared between threads. With exclusive access,
+    /// use the safe [`clear`](Self::clear).
     ///
     /// # Safety
     /// Invalidates all pointers handed out since the last reset. No thread may
@@ -168,6 +242,69 @@ mod tests {
         let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
         assert!(!arena.alloc(arena.capacity(), 1).is_null());
         assert!(arena.alloc(1, 1).is_null());
+    }
+
+    #[test]
+    fn slices_are_initialized_and_disjoint() {
+        let mut arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        for _ in 0..2 {
+            let bytes = arena.alloc_slice(3, 0xAAu8).unwrap();
+            let squares = arena.alloc_slice_with(1000, |i| (i * i) as u64).unwrap();
+            let zeroes = arena.alloc_slice(1000, 0u64).unwrap();
+            zeroes.fill(u64::MAX);
+            bytes.fill(0xBB);
+            assert!((0..1000).all(|i| squares[i] == (i * i) as u64));
+            assert_eq!(squares.as_ptr() as usize % 8, 0);
+            arena.clear();
+            assert_eq!(arena.used(), 0);
+        }
+    }
+
+    #[test]
+    fn slice_that_does_not_fit_is_none() {
+        let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        let fits = arena.capacity() / 8;
+        let unused = |_| -> u64 { panic!("init called without memory") };
+        assert!(arena.alloc_slice_with(fits + 1, unused).is_none());
+        assert!(arena.alloc_slice_with(usize::MAX, unused).is_none());
+        assert!(arena.alloc_slice(fits, 0u64).is_some());
+        assert!(arena.alloc_slice(1, 0u64).is_none());
+    }
+
+    #[test]
+    fn empty_slices_need_no_memory() {
+        let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        assert_eq!(arena.alloc_slice(0, 0u64).unwrap().len(), 0);
+        assert_eq!(arena.alloc_slice(5, ()).unwrap().len(), 5);
+        assert_eq!(arena.used(), 0);
+    }
+
+    #[test]
+    fn threads_get_disjoint_slices() {
+        let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let arena = &arena;
+                s.spawn(move || {
+                    let slices: Vec<_> = (0..100)
+                        .map(|i| arena.alloc_slice(32, t << 32 | i).unwrap())
+                        .collect();
+                    for (i, slice) in slices.iter().enumerate() {
+                        assert!(slice.iter().all(|&v| v == t << 32 | i as u64));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn secure_clear_wipes() {
+        let mut arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        let p = arena.alloc_slice(512, u64::MAX).unwrap().as_ptr();
+        arena.secure_clear();
+        let q = arena.alloc_array::<u64>(512);
+        assert_eq!(p, q.cast_const());
+        assert!((0..512).all(|i| unsafe { *q.add(i) } == 0));
     }
 
     #[test]
