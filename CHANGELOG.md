@@ -29,7 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   round-robin, and a thread whose shard is empty takes a cached region from
   another shard before mapping a new one.
 - `alloc_zeroed` could return stale data when `MADV_DONTNEED` failed, as it does
-  on locked pages (`mlockall`). It now falls back to writing zeroes.
+  on locked pages (`mlockall`).
 - `release_cache()` racing with other threads could wrap the cached-bytes
   counter and permanently disable caching.
 - `SecretBuf::new` and `Arena::with_capacity` return an error for lengths that
