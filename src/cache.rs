@@ -119,7 +119,7 @@ impl Shard {
             // Null the slot before walking the list so that a panic inside
             // `unmap` leaves the shard in a consistent empty state rather than
             // holding a dangling pointer to already-freed memory.
-            let mut node = ptr::replace(head, ptr::null_mut());
+            let mut node = std::mem::replace(head, ptr::null_mut());
             while !node.is_null() {
                 // SAFETY: cached region; read its size and link before unmapping.
                 let (next, total) = unsafe { ((*node).next, (*node).total) };

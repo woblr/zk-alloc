@@ -62,10 +62,10 @@
 #![cfg(target_os = "linux")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod allocator;
 mod cache;
 mod config;
 mod error;
-mod allocator;
 mod size_class;
 mod stats;
 mod sys;
@@ -73,9 +73,9 @@ mod sys;
 pub mod arena;
 pub mod secure;
 
+pub use allocator::ZkAlloc;
 pub use arena::Arena;
 pub use error::MapFailed;
-pub use allocator::ZkAlloc;
 pub use secure::SecretBuf;
 pub use stats::{stats, Stats};
 
