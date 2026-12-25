@@ -61,12 +61,23 @@ fn work(words: usize, tag: u64) -> u64 {
 }
 
 fn main() {
-    let mb: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(64);
-    let secs: f64 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let mb: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let secs: f64 = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2.0);
     let words = mb * 1024 * 1024 / 8;
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
 
-    println!("allocator={} buffer={mb}MB window={secs}s cores={cores}", allocator());
+    println!(
+        "allocator={} buffer={mb}MB window={secs}s cores={cores}",
+        allocator()
+    );
     println!("{:>8}  {:>12}  {:>9}", "threads", "ops/s", "GB/s");
 
     for &threads in &[1usize, 2, 4, 8, cores] {
@@ -95,6 +106,9 @@ fn main() {
 
         let ops: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         let ops_s = ops as f64 / start.elapsed().as_secs_f64();
-        println!("{threads:>8}  {ops_s:>12.0}  {:>9.2}", ops_s * mb as f64 / 1024.0);
+        println!(
+            "{threads:>8}  {ops_s:>12.0}  {:>9.2}",
+            ops_s * mb as f64 / 1024.0
+        );
     }
 }
