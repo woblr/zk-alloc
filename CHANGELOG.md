@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Safe `Arena` API: `alloc_slice` and `alloc_slice_with` return initialized
+  slices that borrow the arena, and `clear` / `secure_clear` free them all.
 - `prover-bench/`: Plonky3 and Groth16 under each allocator. CI proves and
   verifies with both on top of zk-alloc.
 - `SecretBuf` is left out of core dumps (`MADV_DONTDUMP`) and implements `Debug`

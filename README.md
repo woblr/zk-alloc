@@ -127,7 +127,7 @@ proving time over interleaved runs; differences under about 3% are noise:
 | Plonky3, 2^20 rows             | 2659 ms | 2836 ms | 2537 ms | **2500 ms** |
 | Plonky3, 2^18 rows             | 642 ms  | 694 ms  | **619 ms** | **620 ms** |
 | Plonky3, 2^18 rows, THP off    | 632 ms  | 699 ms  | 668 ms  | **612 ms** |
-| Groth16, 2^17 constraints      | 1552 ms | 1450 ms | 1409 ms | **1386 ms** |
+| Groth16, 2^17 constraints      | 1552 ms | 1450 ms | 1409 ms | 1386 ms |
 
 What happens underneath, for Plonky3 with 2^20 rows, per proof:
 
@@ -141,6 +141,7 @@ So be honest with yourself about your workload:
 
 - **Large proofs** gain the most: about 6% over glibc and 12% over jemalloc at
   2^20 rows. Against mimalloc the difference is within noise.
+- **Groth16** varied more between runs than between allocators. Treat it as a tie.
 - **Mid-size proofs** are close to parity with glibc and mimalloc, and the cache
   costs memory: at 2^18 rows zk-alloc peaked at 453 MB against glibc's 357 MB.
 - **The ceiling trades memory for robustness.** On this 16 GB machine, with
@@ -183,10 +184,14 @@ O(1):
 ```rust
 use zk_alloc::Arena;
 
-let arena = Arena::with_capacity(256 * 1024 * 1024)?;
-let scratch = arena.alloc_array::<u64>(1 << 20);
-// ... use scratch for the phase ...
-unsafe { arena.reset() };   // O(1); all pointers from the arena are now invalid
+let mut arena = Arena::with_capacity(256 * 1024 * 1024)?;
+for round in 0..10u64 {
+    // `None` when the arena is full.
+    let scratch = arena.alloc_slice(1 << 20, 0u64).expect("arena too small");
+    scratch[0] = round;
+    // ... use scratch for the phase ...
+    arena.clear(); // O(1); the compiler checks that no slice is still in use
+}
 # Ok::<(), zk_alloc::MapFailed>(())
 ```
 
