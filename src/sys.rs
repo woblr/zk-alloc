@@ -95,6 +95,19 @@ pub fn unmap(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Unmap everything in a mapping of `len` bytes past the first `keep`, rounded up
+/// to a page. Returns false, with the mapping intact, if the kernel refused.
+///
+/// # Safety
+/// `ptr` must be a whole mapping of `len` bytes owned by the caller, `keep <= len`,
+/// and nothing may reference the tail.
+pub unsafe fn trim(ptr: *mut u8, len: usize, keep: usize) -> bool {
+    match round_up(keep, page_size()) {
+        Some(keep) if keep < len => libc::munmap(ptr.add(keep).cast(), len - keep) == 0,
+        _ => true,
+    }
+}
+
 #[inline]
 fn raw_map(len: usize) -> *mut u8 {
     // MAP_NORESERVE: don't account swap up front. The cache reserves a lot of

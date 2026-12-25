@@ -39,6 +39,8 @@ zk-alloc keeps them instead.
 - **Growing a buffer moves pages instead of copying them.** When a large `Vec`
   outgrows its size class and no warm region of the next one is cached, the
   pages are remapped with `mremap`, and only the added tail is faulted in.
+- **Shrinking a buffer cuts off its tail.** `shrink_to_fit` on a large `Vec` copies
+  nothing when more than half of it is kept.
 - **Small allocations go to the system allocator**, which already handles a
   `Box<T>` or a short `String` well — there's nothing to gain by reimplementing
   it, so we don't.

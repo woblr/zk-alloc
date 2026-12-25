@@ -4,6 +4,7 @@
 //! the runtime values (shard count, cache ceiling) depend on the machine and
 //! are resolved on first use without touching the heap.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// A value computed on first use. Racing threads may each compute it, which is
@@ -19,11 +20,14 @@ impl Lazy {
         Lazy(AtomicUsize::new(Self::UNSET))
     }
 
+    /// `compute` returns `None` if the value cannot be determined right now; it is
+    /// then 0 for this call only.
     #[inline]
-    fn get(&self, compute: impl FnOnce() -> usize) -> usize {
+    fn get(&self, compute: impl FnOnce() -> Option<usize>) -> usize {
         match self.0.load(Relaxed) {
             Self::UNSET => {
-                let value = compute().min(Self::UNSET - 1);
+                let Some(value) = compute() else { return 0 };
+                let value = value.min(Self::UNSET - 1);
                 self.0.store(value, Relaxed);
                 value
             }
@@ -43,11 +47,7 @@ pub fn page_size() -> usize {
     static P: Lazy = Lazy::new();
     P.get(|| {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page > 0 {
-            page as usize
-        } else {
-            PAGE
-        }
+        Some(if page > 0 { page as usize } else { PAGE })
     })
 }
 
@@ -85,7 +85,7 @@ pub fn num_shards() -> usize {
     N.get(|| {
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         let cpus = if cpus < 1 { 1 } else { cpus as usize };
-        cpus.next_power_of_two().min(MAX_SHARDS)
+        Some(cpus.next_power_of_two().min(MAX_SHARDS))
     })
 }
 
@@ -99,18 +99,32 @@ const DEFAULT_CEILING_CAP: usize = 1024 * 1024 * 1024;
 /// are returned to the kernel instead of cached. Defaults to an eighth of the
 /// memory available to the process, at most 1 GiB; override with
 /// `ZK_ALLOC_CACHE_BYTES`.
+///
+/// The first call allocates, so it must not be made with a shard locked. Should
+/// one of those allocations be large enough to end up here again, it sees a
+/// ceiling of 0 and bypasses the cache.
 pub fn cache_ceiling() -> usize {
     static C: Lazy = Lazy::new();
+    thread_local!(static RESOLVING: Cell<bool> = const { Cell::new(false) });
     C.get(|| {
-        if let Some(v) = std::env::var_os(CACHE_BYTES_ENV) {
-            if let Some(bytes) = v.to_str().and_then(|s| s.trim().parse::<usize>().ok()) {
-                return bytes;
-            }
+        if RESOLVING.replace(true) {
+            return None;
         }
-        let physical = physical_memory().unwrap_or(DEFAULT_CEILING_CAP * 4);
-        let limit = cgroup_limit(|path| std::fs::read_to_string(path).ok());
-        (physical.min(limit.unwrap_or(usize::MAX)) / 8).min(DEFAULT_CEILING_CAP)
+        let ceiling = resolve_ceiling();
+        RESOLVING.set(false);
+        Some(ceiling)
     })
+}
+
+fn resolve_ceiling() -> usize {
+    if let Some(v) = std::env::var_os(CACHE_BYTES_ENV) {
+        if let Some(bytes) = v.to_str().and_then(|s| s.trim().parse::<usize>().ok()) {
+            return bytes;
+        }
+    }
+    let physical = physical_memory().unwrap_or(DEFAULT_CEILING_CAP * 4);
+    let limit = cgroup_limit(|path| std::fs::read_to_string(path).ok());
+    (physical.min(limit.unwrap_or(usize::MAX)) / 8).min(DEFAULT_CEILING_CAP)
 }
 
 fn physical_memory() -> Option<usize> {

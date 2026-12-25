@@ -4,6 +4,20 @@ All notable changes to `zk-alloc` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Shrinking a large `Vec` (`shrink_to_fit`, `into_boxed_slice`) unmaps its tail
+  instead of copying the rest, if more than half is kept and no cached region of
+  the new size is available. Shrinking no longer fails when memory is exhausted,
+  as long as the result is at least 64 KiB.
+
+### Fixed
+
+- A `ZK_ALLOC_CACHE_BYTES` value of 64 KiB or more, padding included, made the
+  program hang on its first large allocation.
+
 ## [1.1.0] - 2026-12-25
 
 Fixes several serious bugs in 1.0.0, including memory safety ones; upgrading is

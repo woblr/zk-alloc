@@ -107,8 +107,12 @@ unsafe impl GlobalAlloc for ZkAlloc {
             }
         }
 
-        // Anything else (crossing the threshold, or shrinking to a smaller
-        // class): allocate fresh, copy the overlap, free the old block.
+        // Shrinking within the large path: may be able to just cut off the tail.
+        if new_size >= LARGE_THRESHOLD && new_size < old_size {
+            return cache::shrink(ptr, old_size, new_size, layout.align());
+        }
+
+        // Anything else (crossing the threshold, or growth that failed): allocate fresh, copy the overlap, free the old block.
         let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
         let new_ptr = self.alloc(new_layout);
         if !new_ptr.is_null() {
@@ -268,6 +272,42 @@ mod tests {
             assert_eq!(libc::madvise(p.cast(), half, libc::MADV_DONTDUMP), 0);
         }
         unsafe { check_growth(&[40 * MB, 80 * MB], 8, split) };
+    }
+
+    /// Shrink from `old` to `new` bytes, check what is kept, and return whether
+    /// the allocation stayed where it was.
+    unsafe fn check_shrink(old: usize, new: usize, align: usize) -> bool {
+        let layout = |size| Layout::from_size_align(size, align).unwrap();
+        let p = ALLOC.alloc(layout(old));
+        assert!(!p.is_null());
+        for i in (0..old).step_by(4096) {
+            p.add(i).cast::<usize>().write(i);
+        }
+        let q = ALLOC.realloc(p, layout(old), new);
+        assert!(!q.is_null());
+        assert_eq!(q as usize % align, 0);
+        for i in (0..new).step_by(4096) {
+            assert_eq!(q.add(i).cast::<usize>().read(), i);
+        }
+        q.add(new - 1).write(1);
+        ALLOC.dealloc(q, layout(new));
+        p == q
+    }
+
+    #[test]
+    fn realloc_shrink_cuts_off_the_tail() {
+        unsafe {
+            assert!(check_shrink(224 * MB, 160 * MB, 8));
+            // The smaller region was cached at its new size, and is used now.
+            assert!(!check_shrink(224 * MB, 160 * MB, 8));
+            // From a region too large for the cache, with a large alignment.
+            assert!(check_shrink(320 * MB, 192 * MB, 8 * MB));
+        }
+    }
+
+    #[test]
+    fn realloc_shrink_by_a_lot_keeps_the_region_cached() {
+        unsafe { assert!(!check_shrink(112 * MB, 10 * MB, 8)) };
     }
 
     #[test]
