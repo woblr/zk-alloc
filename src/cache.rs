@@ -468,9 +468,19 @@ pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
     STATS.unmapped.fetch_add(1, Relaxed);
 }
 
+/// [`sys::map`], but if the kernel refuses, give it back the whole cache and try
+/// again. Must not be called with a shard locked.
+pub fn map(len: usize, align: usize) -> *mut u8 {
+    let p = sys::map(len, align);
+    if p.is_null() && release_all() > 0 {
+        return sys::map(len, align);
+    }
+    p
+}
+
 #[inline]
 fn map_fresh(total: usize, align: usize) -> *mut u8 {
-    let p = sys::map(total, align);
+    let p = map(total, align);
     if !p.is_null() {
         STATS.misses.fetch_add(1, Relaxed);
         STATS.mapped.fetch_add(1, Relaxed);

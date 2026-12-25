@@ -18,6 +18,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::slice;
 
+use crate::cache;
 use crate::config::page_size;
 use crate::error::MapFailed;
 use crate::sys;
@@ -64,7 +65,7 @@ impl SecretBuf {
         let data_pages = round_up(len.max(1), page).ok_or(too_big)?;
         let total = data_pages.checked_add(2 * page).ok_or(too_big)?;
 
-        let base = sys::map(total, page);
+        let base = cache::map(total, page);
         if base.is_null() {
             return Err(MapFailed { bytes: total });
         }

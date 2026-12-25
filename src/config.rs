@@ -89,17 +89,16 @@ pub fn num_shards() -> usize {
     })
 }
 
-/// Default cache ceiling when physical RAM is unknown, and the hard cap on the
-/// fraction-of-RAM default. Kept deliberately conservative: a real prover
-/// allocates many different sizes across phases, and an over-eager cache
+/// Hard cap on the default cache ceiling. Kept deliberately conservative: a real
+/// prover allocates many different sizes across phases, and an over-eager cache
 /// retains all of them, inflating RSS for no speed benefit on compute-bound
-/// proofs. Raise it with `ZK_ALLOC_CACHE_BYTES` when proving is genuinely
-/// allocation-bound and the memory is available.
+/// proofs.
 const DEFAULT_CEILING_CAP: usize = 1024 * 1024 * 1024;
 
 /// Total bytes the large-region cache may hold resident before freed regions
-/// are returned to the kernel instead of cached. Defaults to `min(RAM/8, 1 GiB)`;
-/// override with `ZK_ALLOC_CACHE_BYTES`.
+/// are returned to the kernel instead of cached. Defaults to an eighth of the
+/// memory available to the process, at most 1 GiB; override with
+/// `ZK_ALLOC_CACHE_BYTES`.
 pub fn cache_ceiling() -> usize {
     static C: Lazy = Lazy::new();
     C.get(|| {
@@ -108,13 +107,109 @@ pub fn cache_ceiling() -> usize {
                 return bytes;
             }
         }
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
-        if pages > 0 && page > 0 {
-            let eighth = (pages as usize / 8).saturating_mul(page as usize);
-            eighth.min(DEFAULT_CEILING_CAP)
-        } else {
-            DEFAULT_CEILING_CAP / 2
-        }
+        let physical = physical_memory().unwrap_or(DEFAULT_CEILING_CAP * 4);
+        let limit = cgroup_limit(|path| std::fs::read_to_string(path).ok());
+        (physical.min(limit.unwrap_or(usize::MAX)) / 8).min(DEFAULT_CEILING_CAP)
     })
+}
+
+fn physical_memory() -> Option<usize> {
+    let pages = usize::try_from(unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) }).ok()?;
+    (pages > 0).then(|| pages.saturating_mul(page_size()))
+}
+
+/// The memory limit of the control group this process runs in, which is how
+/// containers and systemd units are limited. The tightest limit on the way up
+/// the hierarchy applies. `None` if there is no limit.
+///
+/// `read` returns the contents of a file. Reading files allocates, but far less
+/// than would lead back into the cache.
+fn cgroup_limit(read: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    let groups = read("/proc/self/cgroup")?;
+    let mut tightest = None;
+    for line in groups.lines() {
+        // `<id>:<controllers>:<path>`, with no controllers listed for cgroup v2.
+        let mut fields = line.splitn(3, ':').skip(1);
+        let (Some(controllers), Some(path)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (root, file) = if controllers.is_empty() {
+            ("/sys/fs/cgroup", "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        // Up to and including the root, where a container sees its own limit.
+        let mut group = path.trim_end_matches('/');
+        loop {
+            // "max" means unlimited and does not parse.
+            let limit = read(&format!("{root}{group}/{file}"))
+                .and_then(|text| text.trim().parse::<usize>().ok());
+            tightest = match (tightest, limit) {
+                (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+                (a, b) => a.or(b),
+            };
+            match group.rfind('/') {
+                Some(end) => group = &group[..end],
+                None => break,
+            }
+        }
+    }
+    tightest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit(files: &[(&str, &str)]) -> Option<usize> {
+        cgroup_limit(|path| {
+            let file = files.iter().find(|(name, _)| *name == path)?;
+            Some(file.1.to_string())
+        })
+    }
+
+    #[test]
+    fn cgroup_v2_takes_the_tightest_limit() {
+        let files = [
+            ("/proc/self/cgroup", "1:net_cls:/\n0::/a/b/c\n"),
+            ("/sys/fs/cgroup/a/b/c/memory.max", "max\n"),
+            ("/sys/fs/cgroup/a/b/memory.max", "1000\n"),
+            ("/sys/fs/cgroup/a/memory.max", "2000\n"),
+        ];
+        assert_eq!(limit(&files), Some(1000));
+    }
+
+    #[test]
+    fn cgroup_v2_in_a_container() {
+        let files = [
+            ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "4096\n"),
+        ];
+        assert_eq!(limit(&files), Some(4096));
+    }
+
+    #[test]
+    fn cgroup_v1_in_a_container() {
+        // The path is the one on the host, which the container cannot see.
+        let files = [
+            (
+                "/proc/self/cgroup",
+                "5:cpu,cpuacct:/docker/x\n4:memory:/docker/x\n",
+            ),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "4096\n"),
+        ];
+        assert_eq!(limit(&files), Some(4096));
+    }
+
+    #[test]
+    fn no_cgroup_limit() {
+        assert_eq!(limit(&[]), None);
+        let files = [
+            ("/proc/self/cgroup", "0::/a\n"),
+            ("/sys/fs/cgroup/a/memory.max", "max\n"),
+        ];
+        assert_eq!(limit(&files), None);
+    }
 }

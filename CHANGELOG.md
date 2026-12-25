@@ -23,6 +23,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   regions no longer share a cache line.
 
 ### Fixed
+- **The default cache ceiling respects container memory limits** (cgroup v1 and
+  v2). It was based on the RAM of the whole machine, so a process could be
+  killed for exceeding its limit because of cached memory.
+- **An allocation no longer fails while the cache holds memory.** If the kernel
+  refuses a request, the cache is released and the request retried.
 - **A full cache follows the program to new buffer sizes.** Regions of sizes no
   longer in use used to occupy it for good, so once the ceiling was reached,
   later phases could go uncached. They are now evicted to make room.

@@ -39,13 +39,27 @@ impl ZkAlloc {
     }
 }
 
+/// Run a small allocation; if it fails, release the cache and try once more.
+#[inline]
+fn or_reclaim(allocate: impl Fn() -> *mut u8) -> *mut u8 {
+    #[cold]
+    fn reclaim() -> bool {
+        cache::release_all() > 0
+    }
+    let p = allocate();
+    if p.is_null() && reclaim() {
+        return allocate();
+    }
+    p
+}
+
 unsafe impl GlobalAlloc for ZkAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() >= LARGE_THRESHOLD {
             cache::alloc(layout.size(), layout.align())
         } else {
-            System.alloc(layout)
+            or_reclaim(|| System.alloc(layout))
         }
     }
 
@@ -63,7 +77,7 @@ unsafe impl GlobalAlloc for ZkAlloc {
         if layout.size() >= LARGE_THRESHOLD {
             cache::alloc_zeroed(layout.size(), layout.align())
         } else {
-            System.alloc_zeroed(layout)
+            or_reclaim(|| System.alloc_zeroed(layout))
         }
     }
 
@@ -72,7 +86,7 @@ unsafe impl GlobalAlloc for ZkAlloc {
 
         // Both sides small: System may grow in place, so let it try.
         if old_size < LARGE_THRESHOLD && new_size < LARGE_THRESHOLD {
-            return System.realloc(ptr, layout, new_size);
+            return or_reclaim(|| System.realloc(ptr, layout, new_size));
         }
 
         // Both sides large and in the same size class: the existing region
