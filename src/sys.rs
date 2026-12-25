@@ -127,18 +127,6 @@ fn advise_hugepage(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Drop a range's physical pages now. Subsequent reads of anonymous private
-/// memory return zero-fill-on-demand, so this is a cheap lazy re-zero: pages the
-/// caller never touches are never faulted, unlike an eager memset.
-///
-/// Returns false if the kernel refused, in which case the old contents may
-/// still be there.
-#[inline]
-#[must_use]
-pub fn advise_dontneed(ptr: *mut u8, len: usize) -> bool {
-    unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) == 0 }
-}
-
 /// Hint that a cached region's pages may be reclaimed under memory pressure,
 /// without dropping RSS immediately. If the region is reused before the kernel
 /// reclaims, the hint is cancelled on the first write and no re-zeroing or

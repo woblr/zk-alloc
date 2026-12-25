@@ -1,0 +1,41 @@
+# Real provers under different allocators. Not part of the zk-alloc package.
+[package]
+name = "prover-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+# Pick one; the default is the system allocator.
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
+zk-alloc = ["dep:zk-alloc"]
+
+[dependencies]
+zk-alloc = { path = "..", optional = true }
+ark-bn254 = "0.6.0"
+ark-ff = "0.6.0"
+ark-groth16 = "0.6.0"
+ark-relations = "0.6.0"
+ark-snark = "0.6.0"
+ark-std = "0.6.0"
+libc = "0.2.192"
+mimalloc = { version = "3.7.3", optional = true }
+p3-air = "0.8.0"
+p3-baby-bear = "0.8.0"
+p3-challenger = "0.8.0"
+p3-commit = "0.8.0"
+p3-dft = "0.8.0"
+p3-field = "0.8.0"
+p3-fri = "0.8.0"
+p3-matrix = "0.8.0"
+# Only here to turn on multithreading.
+p3-maybe-rayon = { version = "0.8.0", features = ["parallel"] }
+p3-merkle-tree = "0.8.0"
+p3-poseidon2 = "0.8.0"
+p3-symmetric = "0.8.0"
+p3-uni-stark = "0.8.0"
+rand = "0.10.5"
+tikv-jemallocator = { version = "0.8.0", optional = true }

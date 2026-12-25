@@ -25,7 +25,7 @@
 //! global address table. A request below [`LARGE_THRESHOLD`] never reaches this
 //! module; it goes to the system allocator.
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -206,6 +206,55 @@ fn lock(m: &Mutex<ShardCache>) -> MutexGuard<'_, ShardCache> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Guards held across a `fork`. Slot `i` is only touched by the thread that holds
+/// the lock of shard `i`.
+struct ForkGuards(UnsafeCell<[Option<MutexGuard<'static, ShardCache>>; MAX_SHARDS]>);
+unsafe impl Sync for ForkGuards {}
+static FORK_GUARDS: ForkGuards = ForkGuards(UnsafeCell::new([const { None }; MAX_SHARDS]));
+
+/// Keep the cache usable in a forked child. The child only has the thread that
+/// called `fork`, so a shard locked by any other thread at that moment would
+/// stay locked there for good. Taking every lock first rules that out.
+///
+/// Runs when the program is loaded, before it can have threads: installing the
+/// handlers on first use would leave a window for a concurrent `fork`.
+#[used]
+#[link_section = ".init_array"]
+static INSTALL_FORK_HANDLERS: extern "C" fn() = install_fork_handlers;
+
+extern "C" fn install_fork_handlers() {
+    extern "C" fn lock_all() {
+        for (i, shard) in SHARDS.iter().enumerate() {
+            let guard = lock(&shard.0);
+            // SAFETY: we hold lock `i`, which gives us slot `i`.
+            unsafe {
+                FORK_GUARDS
+                    .0
+                    .get()
+                    .cast::<Option<_>>()
+                    .add(i)
+                    .write(Some(guard))
+            };
+        }
+    }
+    extern "C" fn unlock_all() {
+        for i in 0..MAX_SHARDS {
+            // SAFETY: this thread took lock `i` in `lock_all`. The slot is
+            // emptied before the guard is dropped and the lock released.
+            let slot = unsafe {
+                FORK_GUARDS
+                    .0
+                    .get()
+                    .cast::<Option<MutexGuard<ShardCache>>>()
+                    .add(i)
+            };
+            drop(unsafe { slot.replace(None) });
+        }
+    }
+    // Failure (out of memory) leaves things as they would be without handlers.
+    unsafe { libc::pthread_atfork(Some(lock_all), Some(unlock_all), Some(unlock_all)) };
+}
+
 /// This thread's shard index. Threads are numbered round-robin on first use, so
 /// they spread evenly. (A thread-local's *address* does not work as an id: thread
 /// stacks are mapped at a fixed stride, so its low bits match in every thread.)
@@ -249,21 +298,15 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
 /// Like [`alloc`] but zero-initialized. A freshly mapped region is already zero
 /// (the kernel zero-fills anonymous pages on fault), so nothing is done for it.
 ///
-/// A reused region still holds its previous tenant's bytes. If it is too small
-/// for huge pages it is overwritten: that is several times faster than faulting
-/// it back in 4 KiB at a time. Otherwise its pages are dropped with
-/// `MADV_DONTNEED` and read as zero when next touched. Huge pages make those
-/// faults cheap, each is zeroed just before it is used, and a buffer that is
-/// only touched sparsely costs next to nothing.
+/// A reused region still holds its previous tenant's bytes and is overwritten.
+///
+/// Dropping its pages with `MADV_DONTNEED` instead would make a buffer that is
+/// barely touched cheaper, but real provers fill the buffers they ask for. In
+/// Plonky3 the faults that follow cost more kernel time than the write, and far
+/// more when the kernel cannot supply huge pages.
 pub fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     let (ptr, reused) = acquire(size, align);
-    if ptr.is_null() || !reused {
-        return ptr;
-    }
-    let total = class_of(size).total;
-    // The kernel refuses to drop locked pages (a process under `mlockall`, say).
-    // The caller was promised zeroes, so write them in that case too.
-    if total < HUGE_PAGE || !sys::advise_dontneed(ptr, total) {
+    if !ptr.is_null() && reused {
         // SAFETY: the region is ours and spans at least `size` bytes.
         unsafe { ptr::write_bytes(ptr, 0, size) };
     }
