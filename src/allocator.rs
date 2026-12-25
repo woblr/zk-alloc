@@ -164,8 +164,8 @@ mod tests {
 
     #[test]
     fn alloc_zeroed_clears_locked_pages() {
-        // MADV_DONTNEED fails on locked pages, so zeroing needs a fallback.
-        let layout = Layout::from_size_align(80 * 1024, 64).unwrap();
+        // MADV_DONTNEED, used at this size, fails on locked pages.
+        let layout = Layout::from_size_align(20 * 1024 * 1024, 64).unwrap();
         unsafe {
             let a = ALLOC.alloc(layout);
             std::ptr::write_bytes(a, 0xFF, layout.size());

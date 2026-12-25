@@ -48,41 +48,39 @@ per-allocation header and no global address table on the path.
 ## Benchmarks
 
 Synthetic patterns drawn from real prover code (`benches/zk_patterns.rs`), each
-allocator installed globally and measured head-to-head on one 16-core Linux
-box. These are micro-benchmarks of the allocation pattern, not a full prover —
-treat them as indicative. Median times; lower is better.
+allocator installed globally and measured head-to-head on a 6-core/12-thread
+Intel i7-10750H laptop, Linux 7.0, THP set to `madvise`. These are
+micro-benchmarks of the allocation pattern, not a full prover — treat them as
+indicative. Median times; lower is better.
 
-**A coefficient vector allocated, filled with data, and freed every round** (the
-FFT/NTT loop — the prover's hot path):
+| Pattern | glibc | jemalloc | mimalloc | zk-alloc |
+|---------|------:|---------:|---------:|---------:|
+| FFT round, 8 MB               | 206 µs  | 2.63 ms | 198 µs  | **196 µs** |
+| FFT round, 32 MB              | 10.4 ms | 10.7 ms | 793 µs  | **776 µs** |
+| FFT round, 128 MB             | 41.5 ms | 42.9 ms | 3.16 ms | **3.11 ms** |
+| MSM buckets, 1.5 MB × 19      | 7.8 ms  | 7.8 ms  | **1.39 ms** | 1.43 ms |
+| MSM buckets, 6 MB × 16        | 25.7 ms | 28.0 ms | 8.2 ms  | **5.7 ms** |
+| `Vec` pushed to 64 MB         | 22 ms   | 37 ms   | **11 ms** | **11 ms** |
+| `Vec` pushed to 512 MB        | 172 ms  | 336 ms  | **95–116 ms** | 97–204 ms |
+| Phase burst, barely touched   | 566 µs  | **63 µs** | 2.04 ms | 1.93 ms |
 
-| FFT buffer | glibc | jemalloc | mimalloc | zk-alloc |
-|-----------:|------:|---------:|---------:|----------:|
-| 8 MB       | 215 µs | 2.09 ms | 199 µs  | **203 µs** |
-| 32 MB      | 9.7 ms | 9.8 ms  | 1.83 ms | **1.85 ms** |
-| 128 MB     | 41 ms  | 41 ms   | 10.9 ms | **9.6 ms** |
-
-**A burst of large buffers allocated then freed together** (a proof-phase
-boundary), and **`2^c` MSM bucket arrays** (zero-initialized, sparsely used):
-
-| Pattern          | glibc  | jemalloc | mimalloc | zk-alloc |
-|------------------|-------:|---------:|---------:|----------:|
-| phase burst      | 545 µs | 57 µs    | 5.05 ms  | **60 µs** |
-| MSM buckets (6 MB×16) | 31 ms | 25 ms | 7.5 ms   | **7.3 ms** |
+An FFT round allocates a coefficient vector, fills it and frees it. MSM buckets
+are zeroed arrays in which every bucket is then written. The phase burst
+allocates 16 zeroed buffers of 2–6 MB, writes two words in each, and frees them
+together. The 512 MB row varied between runs, so it is given as a range.
 
 What the numbers say:
 
-- **On large data-fill, zk-alloc and mimalloc both keep regions resident and
-  run 4–5× faster than glibc and jemalloc.** jemalloc never thread-caches
-  multi-megabyte objects, so it pays the kernel fault-and-zero cost every round
-  (and is oddly slow at 8 MB, where its decay churns the mapping).
-- **zk-alloc edges mimalloc on the largest buffers** — where its transparent
-  huge pages cut the most TLB pressure — which is exactly where provers spend
-  their memory.
-- **On zero-initialized bursts, zk-alloc matches jemalloc and leaves mimalloc
-  far behind.** Both jemalloc and zk-alloc re-zero a reused region *lazily*
-  (`MADV_DONTNEED`: untouched pages never fault); mimalloc eagerly memsets it.
-  zk-alloc has both behaviours — resident reuse for data-fill, lazy zeroing for
-  `calloc` — so it is never the one left behind.
+- **When buffers are filled, zk-alloc and mimalloc are far ahead of glibc and
+  jemalloc** — about 13× on 32–128 MB FFT buffers — because both keep regions
+  resident instead of paying the kernel's fault-and-zero cost every round.
+- **Against mimalloc it is mostly a tie.** zk-alloc is ahead on multi-megabyte
+  zeroed buffers, where it lets the kernel zero each huge page just before it is
+  used instead of clearing the whole buffer up front.
+- **jemalloc wins when zeroed buffers are barely touched.** With huge pages, the
+  first write to a page zeroes 2 MB. With THP off, zk-alloc matches jemalloc
+  here (63 µs), but the 6 MB MSM row rises to 25 ms: huge pages are the better
+  trade for a prover.
 
 Reproduce (one allocator per build, chosen by feature):
 
@@ -102,17 +100,15 @@ many cores allocate large buffers at once. Each thread repeatedly allocates a
 throughput, GB/s, higher is better:
 
 | threads | glibc | jemalloc | mimalloc | zk-alloc |
-|--------:|------:|---------:|---------:|----------:|
-| 1       | 3.7   | 3.7      | 12.9     | **13.3**  |
-| 4       | 11.0  | 11.5     | 20.6     | **21.1**  |
-| 16      | 13.1  | 18.5     | 20.7     | **20.6**  |
+|--------:|------:|---------:|---------:|---------:|
+| 1       | 3.4   | 3.4      | 15.4     | 15.4     |
+| 4       | 10.7  | 11.3     | 14.3     | 14.3     |
+| 12      | 14.0  | 15.5     | 11.4     | 11.4     |
 
-zk-alloc and mimalloc reuse resident regions and hit memory-bandwidth
-saturation (~20 GB/s) by four threads; glibc and jemalloc pay the fault-and-zero
-cost on every buffer and never catch up (glibc plateaus, jemalloc only closes
-the gap by 16 threads). Against jemalloc — the allocator most provers actually
-run — that is a **3× throughput edge** on large buffers. Against mimalloc it is
-a tie here (mimalloc is excellent; the two are within noise).
+One thread that reuses resident regions already saturates this laptop's memory
+bandwidth, so adding threads cannot help zk-alloc or mimalloc, and at 12 threads
+glibc and jemalloc are ahead. A server with more memory channels has more
+headroom; measure on the machine you prove on.
 
 ```sh
 cargo run --release --example contention --features bench-jemalloc -- 64 3
@@ -123,8 +119,8 @@ cargo run --release --example contention --features bench-global   -- 64 3
 
 The numbers above isolate the *allocation* cost. A real proof also does a lot of
 arithmetic, and when proving is **compute-bound the allocator is not the
-bottleneck**. Proving a ~2^17 plonky2 circuit (repeated squaring) on the same
-box, best of 6 rounds:
+bottleneck**. Proving a ~2^17 plonky2 circuit (repeated squaring) on a 16-core
+box, best of 6 rounds (measured with 1.0.0, not repeated since):
 
 | Allocator | Prove time | Peak RSS |
 |-----------|-----------:|---------:|
@@ -141,7 +137,7 @@ So be honest with yourself about your workload:
 - **Allocation/fault-bound** (very large circuits whose buffers dwarf the
   compute, memory-constrained boxes that are paging, repeated proving of huge
   FFTs, or a profile that shows real time in page faults / `madvise`): this is
-  where the 4–5× shows up.
+  where the gains above show up.
 - **Compute-bound** (a typical mid-size proof): expect parity. Use zk-alloc for
   its arena and witness tooling, not for a speedup that isn't there.
 
