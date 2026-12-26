@@ -172,8 +172,7 @@ impl Shard {
         let Some(index) = stale else { return 0 };
         let (region, total) = cache.detach(index, 0);
         drop(cache);
-        sys::unmap(region, total);
-        STATS.unmapped.fetch_add(1, Relaxed);
+        retire(region, total);
         total
     }
 
@@ -190,8 +189,7 @@ impl Shard {
                 .min_by_key(|&i| cache.lists[i].last_used);
             let Some(index) = oldest else { return };
             let (region, total) = cache.detach(index, 0);
-            sys::unmap(region, total);
-            STATS.unmapped.fetch_add(1, Relaxed);
+            retire(region, total);
         }
     }
 
@@ -262,8 +260,7 @@ impl Shard {
             while !node.is_null() {
                 // SAFETY: cached region; read its size and link before unmapping.
                 let (next, total) = unsafe { ((*node).next, (*node).total) };
-                sys::unmap(node as *mut u8, total);
-                STATS.unmapped.fetch_add(1, Relaxed);
+                retire(node as *mut u8, total);
                 freed += total;
                 node = next;
             }
@@ -288,14 +285,81 @@ static SHARDS: [Shard; MAX_SHARDS] = [const { Shard::new() }; MAX_SHARDS];
 /// Ignore mutex poisoning: a panic while holding a shard lock must not wedge the
 /// global allocator, and the cache invariants survive an unwind.
 #[inline]
-fn lock(m: &Mutex<ShardCache>) -> MutexGuard<'_, ShardCache> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Regions the kernel refused to unmap, by size class. They hold no memory apart
+/// from the page with the [`FreeNode`], so they do not count towards the ceiling,
+/// but their address space can still be used.
+struct Spares([*mut FreeNode; MAX_CLASSES]);
+// SAFETY: as for `ShardCache`.
+unsafe impl Send for Spares {}
+
+/// May be locked with a shard locked, not the other way around.
+static SPARES: Mutex<Spares> = Mutex::new(Spares([ptr::null_mut(); MAX_CLASSES]));
+/// How many there are. Practically always 0, which saves taking the lock.
+static SPARE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Give a region back to the kernel, or keep it as a spare if it is refused.
+fn retire(region: *mut u8, total: usize) {
+    if sys::unmap(region, total) {
+        STATS.unmapped.fetch_add(1, Relaxed);
+    } else if total <= CACHE_MAX_REGION {
+        add_spare(region as *mut FreeNode, total);
+    }
+    // Larger regions are not reused, and only their address space is lost.
+}
+
+#[cold]
+fn add_spare(node: *mut FreeNode, total: usize) {
+    let mut spares = lock(&SPARES);
+    let head = &mut spares.0[class_of(total).index];
+    // SAFETY: the region is still mapped and ours.
+    unsafe { node.write(FreeNode { next: *head, total }) };
+    *head = node;
+    SPARE_COUNT.fetch_add(1, Relaxed);
+}
+
+fn take_spare(index: usize) -> *mut u8 {
+    if SPARE_COUNT.load(Relaxed) == 0 {
+        return ptr::null_mut();
+    }
+    let mut spares = lock(&SPARES);
+    let node = spares.0[index];
+    if !node.is_null() {
+        // SAFETY: a spare region, which starts with a FreeNode.
+        spares.0[index] = unsafe { (*node).next };
+        SPARE_COUNT.fetch_sub(1, Relaxed);
+    }
+    node as *mut u8
+}
+
+/// Try once more to unmap the spares. The mapping count may have dropped.
+fn retire_spares() {
+    if SPARE_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    for index in 0..MAX_CLASSES {
+        let mut node = std::mem::replace(&mut lock(&SPARES).0[index], ptr::null_mut());
+        while !node.is_null() {
+            SPARE_COUNT.fetch_sub(1, Relaxed);
+            // SAFETY: taken off the list above, so it is ours alone.
+            let (next, total) = unsafe { ((*node).next, (*node).total) };
+            retire(node as *mut u8, total);
+            node = next;
+        }
+    }
 }
 
 /// Guards held across a `fork`. Slot `i` is only touched by the thread that holds
 /// the lock of shard `i`.
 struct ForkGuards(UnsafeCell<[Option<MutexGuard<'static, ShardCache>>; MAX_SHARDS]>);
 unsafe impl Sync for ForkGuards {}
+/// The same for [`SPARES`].
+struct SparesGuard(UnsafeCell<Option<MutexGuard<'static, Spares>>>);
+unsafe impl Sync for SparesGuard {}
+static SPARES_GUARD: SparesGuard = SparesGuard(UnsafeCell::new(None));
 static FORK_GUARDS: ForkGuards = ForkGuards(UnsafeCell::new([const { None }; MAX_SHARDS]));
 
 /// Keep the cache usable in a forked child. The child only has the thread that
@@ -322,8 +386,13 @@ extern "C" fn install_fork_handlers() {
                     .write(Some(guard))
             };
         }
+        let guard = lock(&SPARES);
+        // SAFETY: we hold the lock, which gives us its slot.
+        unsafe { SPARES_GUARD.0.get().write(Some(guard)) };
     }
     extern "C" fn unlock_all() {
+        // SAFETY: this thread took the lock in `lock_all`.
+        drop(unsafe { SPARES_GUARD.0.get().replace(None) });
         for i in 0..MAX_SHARDS {
             // SAFETY: this thread took lock `i` in `lock_all`. The slot is
             // emptied before the guard is dropped and the lock released.
@@ -427,7 +496,10 @@ fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     // class is only guaranteed to be `ra`-aligned, so it can only satisfy
     // requests whose alignment that meets.
     if class.total <= CACHE_MAX_REGION && align <= ra {
-        let region = take_cached(class.index);
+        let mut region = take_cached(class.index);
+        if region.is_null() {
+            region = take_spare(class.index);
+        }
         if !region.is_null() {
             return (region, true);
         }
@@ -523,8 +595,7 @@ pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
             return;
         }
     }
-    sys::unmap(ptr, class.total);
-    STATS.unmapped.fetch_add(1, Relaxed);
+    retire(ptr, class.total);
 }
 
 /// [`sys::map`], but if the kernel refuses, give it back the whole cache and try
@@ -552,7 +623,9 @@ fn map_fresh(total: usize, align: usize) -> *mut u8 {
 /// Useful between unrelated jobs in a long-lived process: it trades the warm
 /// cache for a lower resident footprint. Live allocations are untouched.
 pub fn release_all() -> usize {
-    SHARDS.iter().take(num_shards()).map(Shard::drain).sum()
+    let freed = SHARDS.iter().take(num_shards()).map(Shard::drain).sum();
+    retire_spares();
+    freed
 }
 
 /// Shrink the cache to its ceiling, after that was lowered.
@@ -590,6 +663,42 @@ pub fn totals() -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regions_the_kernel_refuses_to_unmap_are_reused() {
+        const SIZE: usize = 48 << 20; // No other test uses this class.
+        const TOUCHED: usize = 1 << 20;
+        // Too large an alignment to be cached.
+        let p = alloc(SIZE, 4 * HUGE_PAGE);
+        assert!(!p.is_null());
+        // SAFETY: within the region, which stays mapped throughout.
+        unsafe { p.add(TOUCHED).write(1) };
+
+        sys::REFUSE_UNMAP.with(|r| r.set(true));
+        dealloc(p, SIZE, 4 * HUGE_PAGE);
+        assert_eq!(SPARE_COUNT.load(Relaxed), 1);
+        assert_eq!(unsafe { p.add(TOUCHED).read() }, 0, "memory not released");
+        retire_spares();
+        assert_eq!(
+            SPARE_COUNT.load(Relaxed),
+            1,
+            "still refused, so still there"
+        );
+
+        let q = alloc_zeroed(SIZE, 64);
+        assert_eq!(p, q, "address space not reused");
+        assert_eq!(SPARE_COUNT.load(Relaxed), 0);
+        let start = unsafe { std::slice::from_raw_parts(q, TOUCHED) };
+        assert!(start.iter().all(|&b| b == 0), "bookkeeping left behind");
+
+        dealloc(q, SIZE, 4 * HUGE_PAGE);
+        assert_eq!(SPARE_COUNT.load(Relaxed), 1);
+        sys::REFUSE_UNMAP.with(|r| r.set(false));
+        let unmapped = STATS.unmapped.load(Relaxed);
+        retire_spares();
+        assert_eq!(SPARE_COUNT.load(Relaxed), 0);
+        assert!(STATS.unmapped.load(Relaxed) > unmapped);
+    }
 
     #[test]
     fn threads_spread_over_shards() {

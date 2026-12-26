@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A region the kernel refuses to unmap, which happens near the limit on the number
+  of mappings (`vm.max_map_count`), is no longer leaked: its memory is released and
+  its address space reused.
 - The crate compiles for 32-bit Linux targets.
 - A `ZK_ALLOC_CACHE_BYTES` value of 64 KiB or more, padding included, made the
   program hang on its first large allocation.
