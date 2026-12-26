@@ -231,7 +231,9 @@ lives in registers and on the stack, beyond its reach.
   default — deliberately conservative so it never balloons RSS on a workload it
   doesn't help. In a container or systemd unit, "available" is its memory limit
   (cgroup v1 or v2). Override
-  with `ZK_ALLOC_CACHE_BYTES` (in bytes); raise it when proving is genuinely
+  with the `ZK_ALLOC_CACHE_BYTES` environment variable (`2G`, `256M` or a plain
+  number of bytes) or from code with `zk_alloc::set_cache_ceiling(bytes)`;
+  `zk_alloc::cache_ceiling()` returns the value in effect. Raise it when proving is genuinely
   allocation-bound and you have the memory. This is the lever between proving
   speed (a bigger cache stays warmer) and resident footprint.
 - `zk_alloc::stats()` reports the cache hit rate — useful for confirming the

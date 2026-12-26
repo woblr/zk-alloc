@@ -28,11 +28,21 @@ impl Lazy {
             Self::UNSET => {
                 let Some(value) = compute() else { return 0 };
                 let value = value.min(Self::UNSET - 1);
-                self.0.store(value, Relaxed);
-                value
+                // If it was `set` meanwhile, that value stands.
+                match self
+                    .0
+                    .compare_exchange(Self::UNSET, value, Relaxed, Relaxed)
+                {
+                    Ok(_) => value,
+                    Err(current) => current,
+                }
             }
             value => value,
         }
+    }
+
+    fn set(&self, value: usize) {
+        self.0.store(value.min(Self::UNSET - 1), Relaxed);
     }
 }
 
@@ -75,7 +85,7 @@ pub const MAX_CLASSES: usize = 56;
 /// power of two, capped here.
 pub const MAX_SHARDS: usize = 64;
 
-/// Environment override for the cache ceiling, in bytes.
+/// Environment override for the cache ceiling, as understood by [`parse_bytes`].
 pub const CACHE_BYTES_ENV: &str = "ZK_ALLOC_CACHE_BYTES";
 
 /// How many shards to spread the cache across — CPU count rounded up to a power
@@ -98,15 +108,14 @@ const DEFAULT_CEILING_CAP: usize = 1024 * 1024 * 1024;
 /// Total bytes the large-region cache may hold resident before freed regions
 /// are returned to the kernel instead of cached. Defaults to an eighth of the
 /// memory available to the process, at most 1 GiB; override with
-/// `ZK_ALLOC_CACHE_BYTES`.
+/// `ZK_ALLOC_CACHE_BYTES` or [`set_cache_ceiling`].
 ///
 /// The first call allocates, so it must not be made with a shard locked. Should
 /// one of those allocations be large enough to end up here again, it sees a
 /// ceiling of 0 and bypasses the cache.
 pub fn cache_ceiling() -> usize {
-    static C: Lazy = Lazy::new();
     thread_local!(static RESOLVING: Cell<bool> = const { Cell::new(false) });
-    C.get(|| {
+    CEILING.get(|| {
         if RESOLVING.replace(true) {
             return None;
         }
@@ -116,9 +125,33 @@ pub fn cache_ceiling() -> usize {
     })
 }
 
+static CEILING: Lazy = Lazy::new();
+
+/// Replace the cache ceiling. Does not shrink a cache that is above it.
+pub fn set_cache_ceiling(bytes: usize) {
+    CEILING.set(bytes);
+}
+
+/// Parse a number of bytes with an optional unit: `K`, `M`, `G` or `T`, also
+/// written like `MB` or `MiB`, in any case. All are powers of 1024.
+fn parse_bytes(text: &str) -> Option<usize> {
+    let text = text.trim();
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let shift = match unit.trim_start().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return None,
+    };
+    number.parse::<usize>().ok()?.checked_mul(1 << shift)
+}
+
 fn resolve_ceiling() -> usize {
     if let Some(v) = std::env::var_os(CACHE_BYTES_ENV) {
-        if let Some(bytes) = v.to_str().and_then(|s| s.trim().parse::<usize>().ok()) {
+        if let Some(bytes) = v.to_str().and_then(parse_bytes) {
             return bytes;
         }
     }
@@ -176,6 +209,25 @@ fn cgroup_limit(read: impl Fn(&str) -> Option<String>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_counts_with_units() {
+        for (text, bytes) in [
+            ("0", 0),
+            (" 268435456\n", 256 << 20),
+            ("64k", 64 << 10),
+            ("256M", 256 << 20),
+            ("256 MiB", 256 << 20),
+            ("2G", 2 << 30),
+            ("2gb", 2 << 30),
+            ("1T", 1 << 40),
+        ] {
+            assert_eq!(parse_bytes(text), Some(bytes), "{text:?}");
+        }
+        for text in ["", "G", "-1", "1.5G", "2 G B", "2X", "99999999999T"] {
+            assert_eq!(parse_bytes(text), None, "{text:?}");
+        }
+    }
 
     fn limit(files: &[(&str, &str)]) -> Option<usize> {
         cgroup_limit(|path| {

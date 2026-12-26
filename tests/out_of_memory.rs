@@ -55,6 +55,26 @@ fn cache_is_released_before_failing() {
     fill_cache();
     drop(SecretBuf::new(128 * MB).expect("secret buffer failed with a full cache"));
 
+    // Shrinking by a lot copies into a new region, but must not depend on one.
+    zk_alloc::release_cache();
+    unsafe {
+        let p = ALLOC.alloc(layout(256 * MB));
+        let filler = ALLOC.alloc(layout(40 * MB));
+        assert!(!p.is_null() && !filler.is_null());
+        assert!(ALLOC.alloc(layout(96 * MB)).is_null(), "too much room left");
+        p.add(96 * MB - 1).write(7);
+        let q = ALLOC.realloc(p, layout(256 * MB), 96 * MB);
+        assert_eq!(q, p, "should give back the tail");
+        assert_eq!(q.add(96 * MB - 1).read(), 7);
+        // The tail really is free again.
+        let r = ALLOC.alloc(layout(128 * MB));
+        assert!(!r.is_null());
+        for (p, size) in [(r, 128), (q, 96), (filler, 40)] {
+            ALLOC.dealloc(p, layout(size * MB));
+        }
+    }
+    zk_alloc::release_cache();
+
     // What really does not fit still fails cleanly.
     fill_cache();
     assert!(unsafe { ALLOC.alloc(layout(2048 * MB)) }.is_null());
