@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Arena::secure_clear` and `secure_reset` also wipe what was allocated before
+  earlier calls to `clear` or `reset`. Secrets from then used to stay in memory if
+  the last round used less of the arena.
 - A region the kernel refuses to unmap, which happens near the limit on the number
   of mappings (`vm.max_map_count`), is no longer leaked: its memory is released and
   its address space reused.
