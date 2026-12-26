@@ -28,6 +28,9 @@ pub struct Arena {
     base: *mut u8,
     capacity: usize,
     cursor: AtomicUsize,
+    /// How far the cursor had got at any reset since the last wipe. Bytes from
+    /// there on have never been handed out, or have been wiped.
+    unwiped: AtomicUsize,
 }
 
 impl Arena {
@@ -42,6 +45,7 @@ impl Arena {
             base,
             capacity,
             cursor: AtomicUsize::new(0),
+            unwiped: AtomicUsize::new(0),
         })
     }
 
@@ -149,8 +153,9 @@ impl Arena {
         unsafe { self.reset() }
     }
 
-    /// Like [`clear`](Self::clear), but wipes the used bytes first, for arenas
-    /// that held secret data.
+    /// Like [`clear`](Self::clear), but wipes the memory first, for arenas that
+    /// held secret data. This includes what was allocated before earlier calls to
+    /// `clear`, which leave the contents in place.
     #[inline]
     pub fn secure_clear(&mut self) {
         // SAFETY: as in `clear`.
@@ -167,21 +172,24 @@ impl Arena {
     /// be allocating from or referencing arena memory during this call.
     #[inline]
     pub unsafe fn reset(&self) {
+        self.unwiped.fetch_max(self.used(), Ordering::Relaxed);
         self.cursor.store(0, Ordering::Release);
     }
 
-    /// Like [`reset`](Self::reset) but wipes the used bytes first with a
-    /// compiler-resistant zero — for arenas that held secret data.
+    /// Like [`reset`](Self::reset) but first wipes everything handed out since the
+    /// last wipe, including before earlier resets, with a compiler-resistant zero
+    /// — for arenas that held secret data.
     ///
     /// # Safety
     /// Same as [`reset`](Self::reset).
     #[inline]
     pub unsafe fn secure_reset(&self) {
-        let used = self.used();
+        let used = self.used().max(self.unwiped.load(Ordering::Relaxed));
         if used > 0 {
             sys::secure_zero(self.base, used);
         }
-        self.reset();
+        self.unwiped.store(0, Ordering::Relaxed);
+        self.cursor.store(0, Ordering::Release);
     }
 
     /// Bytes handed out since the last reset.
@@ -242,6 +250,30 @@ mod tests {
         let arena = Arena::with_capacity(HUGE_PAGE).unwrap();
         assert!(!arena.alloc(arena.capacity(), 1).is_null());
         assert!(arena.alloc(1, 1).is_null());
+    }
+
+    #[test]
+    fn secure_clear_wipes_what_earlier_clears_left() {
+        let mut arena = Arena::with_capacity(HUGE_PAGE).unwrap();
+        let is_wiped = |arena: &Arena| {
+            // SAFETY: the mapping spans `capacity` bytes and nothing borrows it.
+            let bytes = unsafe { std::slice::from_raw_parts(arena.base, arena.capacity) };
+            bytes.iter().all(|&b| b == 0)
+        };
+        arena.alloc_slice(100_000, 0xAAu8).unwrap();
+        arena.clear();
+        arena.alloc_slice(200_000, 0xAAu8).unwrap();
+        arena.clear();
+        arena.alloc_slice(10, 0xAAu8).unwrap();
+        assert!(!is_wiped(&arena));
+        arena.secure_clear();
+        assert_eq!(arena.used(), 0);
+        assert!(is_wiped(&arena), "bytes from before the first clear remain");
+
+        // Starts over: the next round is tracked afresh.
+        arena.alloc_slice(300_000, 0xAAu8).unwrap();
+        arena.secure_clear();
+        assert!(is_wiped(&arena));
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //!   secret to disk;
 //! - **wiped on drop** with `explicit_bzero`, which the compiler may not elide.
 //!
+//! A process created with `fork` gets a copy of the secret, and the kernel does not
+//! carry the lock over to it.
+//!
 //! It does not protect copies you make elsewhere: a field element read into a
 //! local variable lives in registers and on the stack, beyond this buffer's
 //! reach. Keep secrets in the buffer as long as you can, and clear stack
