@@ -75,7 +75,8 @@ struct ShardCache {
     hits: u64,
 }
 
-/// Sum of every shard's `reserved`. Never stays above the cache ceiling.
+/// Sum of every shard's `reserved`. Never stays above the cache ceiling,
+/// except that a region being freed while the ceiling is lowered may slip in.
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
 
 /// How often the full cache has turned a region away. Every cached free reads
@@ -174,6 +175,24 @@ impl Shard {
         sys::unmap(region, total);
         STATS.unmapped.fetch_add(1, Relaxed);
         total
+    }
+
+    /// Give up unused reservation, then unmap regions, least recently used classes
+    /// first, until all shards together are within `ceiling`.
+    fn trim(&self, ceiling: usize) {
+        let mut cache = lock(&self.0);
+        let slack = cache.reserved - cache.bytes;
+        cache.reserved -= slack;
+        RESERVED.fetch_sub(slack, Relaxed);
+        while RESERVED.load(Relaxed) > ceiling {
+            let oldest = (0..MAX_CLASSES)
+                .filter(|&i| !cache.lists[i].head.is_null())
+                .min_by_key(|&i| cache.lists[i].last_used);
+            let Some(index) = oldest else { return };
+            let (region, total) = cache.detach(index, 0);
+            sys::unmap(region, total);
+            STATS.unmapped.fetch_add(1, Relaxed);
+        }
     }
 
     /// Cache a region. Returns false, leaving the region with the caller, if
@@ -534,6 +553,14 @@ fn map_fresh(total: usize, align: usize) -> *mut u8 {
 /// cache for a lower resident footprint. Live allocations are untouched.
 pub fn release_all() -> usize {
     SHARDS.iter().take(num_shards()).map(Shard::drain).sum()
+}
+
+/// Shrink the cache to its ceiling, after that was lowered.
+pub fn enforce_ceiling() {
+    let ceiling = cache_ceiling();
+    for shard in SHARDS.iter().take(num_shards()) {
+        shard.trim(ceiling);
+    }
 }
 
 /// Advise every cached region reclaimable under memory pressure while keeping

@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `set_cache_ceiling` changes the cache ceiling at run time and `cache_ceiling`
+  returns the one in effect.
+- `ZK_ALLOC_CACHE_BYTES` accepts units, such as `2G` or `256MiB`. Such values used
+  to be ignored silently.
+
 ### Changed
 
 - Shrinking a large `Vec` (`shrink_to_fit`, `into_boxed_slice`) unmaps its tail

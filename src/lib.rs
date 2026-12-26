@@ -50,8 +50,9 @@
 //!
 //! [`stats`] reports the cache hit rate. The cache holds up to an eighth
 //! of the memory available to the process, and at most 1 GiB, by default
-//! (conservative, so it does no harm on workloads it cannot help); override with the `ZK_ALLOC_CACHE_BYTES` environment variable, and
-//! call [`release_cache`] to hand the cached address space back between
+//! (conservative, so it does no harm on workloads it cannot help). Override that
+//! with the `ZK_ALLOC_CACHE_BYTES` environment variable (`2G`, `256M` or a plain
+//! number of bytes) or [`set_cache_ceiling`], and call [`release_cache`] to hand the cached address space back between
 //! unrelated jobs.
 //!
 //! ## Platform
@@ -97,6 +98,32 @@ pub fn release_cache() -> usize {
 /// may run again soon.
 pub fn soften_cache() -> usize {
     cache::soften_all()
+}
+
+/// The most bytes the large-allocation cache may hold.
+///
+/// Unless changed with [`set_cache_ceiling`], this is the `ZK_ALLOC_CACHE_BYTES`
+/// environment variable, or the default if that is unset or not understood.
+#[must_use]
+pub fn cache_ceiling() -> usize {
+    config::cache_ceiling()
+}
+
+/// Change how many bytes the large-allocation cache may hold, overriding
+/// `ZK_ALLOC_CACHE_BYTES`. 0 turns the cache off.
+///
+/// Cached regions beyond the new ceiling are returned to the kernel right away.
+/// Can be called at any time, for example to give the cache less room in a phase
+/// that needs the memory elsewhere. A region that another thread is freeing at
+/// that very moment may still be cached under the old ceiling.
+///
+/// ```
+/// zk_alloc::set_cache_ceiling(256 << 20); // 256 MiB
+/// assert_eq!(zk_alloc::cache_ceiling(), 256 << 20);
+/// ```
+pub fn set_cache_ceiling(bytes: usize) {
+    config::set_cache_ceiling(bytes);
+    cache::enforce_ceiling();
 }
 
 /// Bytes currently parked in the large-allocation cache.
