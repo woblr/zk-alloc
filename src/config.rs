@@ -146,7 +146,8 @@ fn parse_bytes(text: &str) -> Option<usize> {
         "t" | "tb" | "tib" => 40,
         _ => return None,
     };
-    number.parse::<usize>().ok()?.checked_mul(1 << shift)
+    let unit = 1usize.checked_shl(shift)?; // A 32-bit size cannot hold `1T`.
+    number.parse::<usize>().ok()?.checked_mul(unit)
 }
 
 fn resolve_ceiling() -> usize {
@@ -155,7 +156,7 @@ fn resolve_ceiling() -> usize {
             return bytes;
         }
     }
-    let physical = physical_memory().unwrap_or(DEFAULT_CEILING_CAP * 4);
+    let physical = physical_memory().unwrap_or(DEFAULT_CEILING_CAP.saturating_mul(4));
     let limit = cgroup_limit(|path| std::fs::read_to_string(path).ok());
     (physical.min(limit.unwrap_or(usize::MAX)) / 8).min(DEFAULT_CEILING_CAP)
 }
@@ -220,10 +221,10 @@ mod tests {
             ("256 MiB", 256 << 20),
             ("2G", 2 << 30),
             ("2gb", 2 << 30),
-            ("1T", 1 << 40),
         ] {
             assert_eq!(parse_bytes(text), Some(bytes), "{text:?}");
         }
+        assert_eq!(parse_bytes("1T"), 1usize.checked_shl(40));
         for text in ["", "G", "-1", "1.5G", "2 G B", "2X", "99999999999T"] {
             assert_eq!(parse_bytes(text), None, "{text:?}");
         }
