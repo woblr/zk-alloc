@@ -254,7 +254,7 @@ mod tests {
             zeroes.fill(u64::MAX);
             bytes.fill(0xBB);
             assert!((0..1000).all(|i| squares[i] == (i * i) as u64));
-            assert_eq!(squares.as_ptr() as usize % 8, 0);
+            assert_eq!(squares.as_ptr() as usize % std::mem::align_of::<u64>(), 0);
             arena.clear();
             assert_eq!(arena.used(), 0);
         }
