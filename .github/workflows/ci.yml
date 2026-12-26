@@ -33,6 +33,27 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features
 
+  # musl for static binaries, i686 because sizes that fit 64 bits may overflow 32.
+  targets:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            packages: musl-tools
+          - target: i686-unknown-linux-gnu
+            packages: gcc-multilib
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: C toolchain
+        run: sudo apt-get update -q && sudo apt-get install -qy ${{ matrix.packages }}
+      - name: Test
+        run: cargo test --no-fail-fast --target ${{ matrix.target }}
+
   provers:
     runs-on: ubuntu-latest
     steps:
