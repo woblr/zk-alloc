@@ -22,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The crate compiles for 32-bit Linux targets.
 - A `ZK_ALLOC_CACHE_BYTES` value of 64 KiB or more, padding included, made the
   program hang on its first large allocation.
 

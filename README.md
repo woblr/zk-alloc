@@ -256,6 +256,10 @@ Linux only. The allocator depends on `mmap`/`madvise` semantics
 (`MADV_HUGEPAGE`, `MADV_FREE`) with no portable equivalent. Other platforms are
 out of scope for now.
 
+CI runs the tests on x86-64 and aarch64 with glibc, on x86-64 with musl, and on
+32-bit x86. On a 32-bit system, address space is scarce: consider a lower cache
+ceiling.
+
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at
