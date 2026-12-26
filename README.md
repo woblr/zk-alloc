@@ -165,7 +165,7 @@ cargo run --release --features zk-alloc -- plonky3 20 3  # or jemalloc, mimalloc
 
 ```toml
 [dependencies]
-zk-alloc = { git = "https://github.com/woblr/zk-alloc", tag = "v1.1.0" }
+zk-alloc = { git = "https://github.com/woblr/zk-alloc", tag = "v1.2.0" }
 ```
 
 This project is not on crates.io. The crate published there as `zk-alloc` is a
