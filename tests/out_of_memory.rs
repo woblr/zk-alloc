@@ -77,5 +77,5 @@ fn cache_is_released_before_failing() {
 
     // What really does not fit still fails cleanly.
     fill_cache();
-    assert!(unsafe { ALLOC.alloc(layout(2048 * MB)) }.is_null());
+    assert!(unsafe { ALLOC.alloc(layout(1024 * MB)) }.is_null());
 }
