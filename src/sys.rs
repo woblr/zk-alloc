@@ -85,14 +85,31 @@ pub unsafe fn move_into(old: *mut u8, old_len: usize, new: *mut u8, new_len: usi
 }
 
 /// Unmap a region previously returned by [`map`].
-#[inline]
-pub fn unmap(ptr: *mut u8, len: usize) {
+///
+/// The kernel can refuse: it merges neighbouring mappings, so this may have to
+/// split one, and a process can only have `vm.max_map_count` of them. The region
+/// then stays mapped, but its memory is given back, and this returns false.
+pub fn unmap(ptr: *mut u8, len: usize) -> bool {
     if ptr.is_null() {
-        return;
+        return true;
     }
+    #[cfg(test)]
+    let refused = REFUSE_UNMAP.with(|r| r.get());
+    #[cfg(not(test))]
+    let refused = false;
     unsafe {
-        libc::munmap(ptr as *mut libc::c_void, len);
+        if !refused && libc::munmap(ptr.cast(), len) == 0 {
+            return true;
+        }
+        libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
     }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`unmap`] behave as if the kernel refused, on this thread.
+    pub static REFUSE_UNMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Unmap everything in a mapping of `len` bytes past the first `keep`, rounded up
