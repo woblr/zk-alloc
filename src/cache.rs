@@ -52,6 +52,8 @@ use crate::sys;
 struct FreeNode {
     next: *mut FreeNode,
     total: usize,
+    /// Whether the kernel may reclaim the region, see [`Shard::soften`].
+    softened: bool,
 }
 
 /// The cached regions of one size class in one shard.
@@ -251,8 +253,11 @@ impl Shard {
         cache.bytes += total;
         // SAFETY: `region` is ours and at least `total` (>= a FreeNode) bytes.
         unsafe {
-            (*node).next = cache.lists[index].head;
-            (*node).total = total;
+            node.write(FreeNode {
+                next: cache.lists[index].head,
+                total,
+                softened: false,
+            });
         }
         cache.lists[index].head = node;
         cache.lists[index].last_used = TURNED_AWAY.0.load(Relaxed);
@@ -260,32 +265,39 @@ impl Shard {
         true
     }
 
-    /// Advise every cached region as `MADV_FREE`: the regions stay in the cache
-    /// (warm), but the kernel may reclaim their physical pages under pressure.
-    /// If a region is reused before that happens, the first write cancels the
-    /// advice and no re-fault occurs. Returns bytes softened.
-    fn soften(&self) -> usize {
-        let cache = lock(&self.cache);
-        let mut bytes = 0usize;
+    /// Advise the cached regions of at least `min` bytes as `MADV_FREE`: they stay
+    /// in the cache (warm), but the kernel may reclaim their physical pages under
+    /// pressure. If a region is reused before that happens, the first write cancels
+    /// the advice and no re-fault occurs.
+    ///
+    /// Each region is advised once per stay in the cache. Regions are added and
+    /// taken at the head of a list, so those not advised yet come first.
+    fn soften(cache: &mut ShardCache, min: usize) {
         for list in cache.lists.iter() {
             let mut node = list.head;
             while !node.is_null() {
-                // SAFETY: cached region we own; read link/size before advising.
-                let (next, total) = unsafe { ((*node).next, (*node).total) };
-                // Skip the first page so the FreeNode metadata is never reclaimed
-                // by the kernel. If the kernel zero-fills that page, the next
-                // pop() would read a null `next` pointer and silently truncate the
-                // free list, leaking every region below the reclaimed node.
-                let data = (node as *mut u8).wrapping_add(page_size());
-                let data_len = total.saturating_sub(page_size());
-                if data_len > 0 {
-                    sys::advise_free(data, data_len);
+                // SAFETY: a cached region, which starts with a FreeNode. The shard
+                // is locked, so nothing else refers to it.
+                let region = unsafe { &mut *node };
+                if region.softened || region.total < min {
+                    break; // All regions of a list have the same size.
                 }
-                bytes += total;
-                node = next;
+                // Leave the first page alone so that the FreeNode is never
+                // reclaimed: a zeroed `next` would silently cut off the list. For
+                // big regions leave the whole first huge page, to not split it.
+                let skip = if region.total >= 4 * HUGE_PAGE {
+                    HUGE_PAGE
+                } else {
+                    page_size()
+                };
+                if region.total > skip {
+                    let data = (node as *mut u8).wrapping_add(skip);
+                    sys::advise_free(data, region.total - skip);
+                }
+                region.softened = true;
+                node = region.next;
             }
         }
-        bytes
     }
 
     /// Unmap everything held in this shard, returning bytes released.
@@ -357,7 +369,13 @@ fn add_spare(node: *mut FreeNode, total: usize) {
     let mut spares = lock(&SPARES);
     let head = &mut spares.0[class_of(total).index];
     // SAFETY: the region is still mapped and ours.
-    unsafe { node.write(FreeNode { next: *head, total }) };
+    unsafe {
+        node.write(FreeNode {
+            next: *head,
+            total,
+            softened: false,
+        })
+    };
     *head = node;
     SPARE_COUNT.fetch_add(1, Relaxed);
 }
@@ -639,9 +657,40 @@ pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
     retire(ptr, class.total);
 }
 
-/// [`sys::map`], but if the kernel refuses, give it back the whole cache and try
-/// again. Must not be called with a shard locked.
+/// Cached regions below this size are not worth a system call to
+/// [`offer_to_kernel`].
+const OFFER_MIN: usize = 256 * 1024;
+
+/// Let the kernel reclaim what is in the cache if it runs short of memory, rather
+/// than kill the process. Skips busy shards.
+///
+/// Called when `len` bytes are about to be mapped, because that is when the process
+/// grows. A prover that has warmed up maps nothing new, and so pays nothing for
+/// this. For others it is done once per sixteenth of the ceiling mapped, to keep the
+/// cost small next to that of the new memory.
+fn offer_to_kernel(len: usize) {
+    static MAPPED: AtomicUsize = AtomicUsize::new(0);
+    let mapped = MAPPED.fetch_add(len, Relaxed).saturating_add(len);
+    if mapped < cache_ceiling() / 16 {
+        return;
+    }
+    MAPPED.store(0, Relaxed);
+    for shard in SHARDS.iter().take(num_shards()) {
+        if shard.filled.0.load(Relaxed) == 0 {
+            continue;
+        }
+        match shard.cache.try_lock() {
+            Ok(mut cache) => Shard::soften(&mut cache, OFFER_MIN),
+            Err(TryLockError::Poisoned(p)) => Shard::soften(&mut p.into_inner(), OFFER_MIN),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+}
+
+/// [`sys::map`], but first offer the cache to the kernel, and if it still refuses,
+/// give the whole cache back and try again. Must not be called with a shard locked.
 pub fn map(len: usize, align: usize) -> *mut u8 {
+    offer_to_kernel(len);
     let p = sys::map(len, align);
     if p.is_null() && release_all() > 0 {
         return sys::map(len, align);
@@ -680,7 +729,12 @@ pub fn enforce_ceiling() {
 /// Advise every cached region reclaimable under memory pressure while keeping
 /// it in the cache. Returns bytes softened.
 pub fn soften_all() -> usize {
-    SHARDS.iter().take(num_shards()).map(Shard::soften).sum()
+    let soften = |shard: &Shard| {
+        let mut cache = lock(&shard.cache);
+        Shard::soften(&mut cache, 0);
+        cache.bytes
+    };
+    SHARDS.iter().take(num_shards()).map(soften).sum()
 }
 
 /// Total bytes currently parked in the cache.

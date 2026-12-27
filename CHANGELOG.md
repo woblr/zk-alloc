@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A full cache could get the process killed at a container's memory limit. Cached
+  regions are now marked as reclaimable while the process grows, so the kernel can
+  take them back first.
+
 ### Changed
 
 - Finding a cached region that another thread freed no longer tries the lock of
