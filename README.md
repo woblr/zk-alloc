@@ -244,10 +244,17 @@ lives in registers and on the stack, beyond its reach.
 
 ## Memory footprint
 
-zk-alloc trades resident memory for speed: a warm cache *is* held memory. If the
-kernel refuses an allocation, the whole cache is released before the allocation
-is allowed to fail. If
-you are memory-bound rather than latency-bound, lower `ZK_ALLOC_CACHE_BYTES`,
+zk-alloc trades resident memory for speed: a warm cache *is* held memory. It gives
+way when memory runs out:
+
+- While the process keeps mapping new memory, cached regions of 256 KiB and more
+  are marked as reclaimable (`MADV_FREE`). At a container's memory limit, the
+  kernel takes them back instead of killing the process. Some cached memory stays
+  unmarked, and growth in small allocations alone does not trigger this.
+- If the kernel refuses an allocation, the whole cache is released before the
+  allocation is allowed to fail.
+
+If you are memory-bound rather than latency-bound, lower `ZK_ALLOC_CACHE_BYTES`,
 or call `soften_cache()` / `release_cache()` when a prover goes idle.
 
 ## Platform
