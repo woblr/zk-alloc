@@ -135,9 +135,15 @@ fn random_operations_keep_contents() {
                             block.resize(&mut rng);
                             Some(block)
                         }
-                        (Some(block), 40..=97) => {
+                        (Some(block), 40..=96) => {
                             block.free();
                             None
+                        }
+                        (Some(block), 97) => {
+                            // Also changes how often the cache is offered to the
+                            // kernel while the process grows.
+                            zk_alloc::set_cache_ceiling([0, 8, 32, 64][rng.below(4)] * MB);
+                            Some(block)
                         }
                         (Some(block), 98) => {
                             zk_alloc::release_cache();
@@ -170,6 +176,20 @@ fn random_operations_keep_contents() {
     assert!(stats.cache_hits > 0 && stats.regions_unmapped > 0);
     zk_alloc::release_cache();
     assert_eq!(zk_alloc::cached_bytes(), 0);
+    // The whole ceiling must be usable again, whatever it was in between.
+    zk_alloc::set_cache_ceiling(32 * MB);
+    let layout = Layout::from_size_align(MB, 64).unwrap();
+    let live: Vec<_> = (0..40).map(|_| unsafe { ALLOC.alloc(layout) }).collect();
+    for p in live {
+        assert!(!p.is_null());
+        unsafe { ALLOC.dealloc(p, layout) };
+    }
+    assert_eq!(
+        zk_alloc::cached_bytes(),
+        32 * MB,
+        "part of the ceiling lost"
+    );
+    zk_alloc::release_cache();
     let stats = zk_alloc::stats();
     assert_eq!(
         stats.regions_mapped, stats.regions_unmapped,
