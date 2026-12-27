@@ -36,7 +36,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use crate::config::{
@@ -117,43 +117,77 @@ unsafe impl Send for ShardCache {}
 /// Aligned so that no two shards share a cache line (128 covers the adjacent-line
 /// prefetcher).
 #[repr(align(128))]
-struct Shard(Mutex<ShardCache>);
+struct Shard {
+    cache: Mutex<ShardCache>,
+    filled: Filled,
+}
+
+/// Bit `i` is set while the shard has regions of class `i`. Changed with the shard
+/// locked, but read without, so other threads can pass over a shard that has
+/// nothing for them. On cache lines of its own to keep them off the lock's.
+#[repr(align(128))]
+struct Filled(AtomicU64);
+const _: () = assert!(MAX_CLASSES <= u64::BITS as usize);
 
 impl Shard {
     const fn new() -> Self {
-        Shard(Mutex::new(ShardCache {
-            lists: [FreeList {
-                head: ptr::null_mut(),
-                last_used: 0,
-            }; MAX_CLASSES],
-            bytes: 0,
-            reserved: 0,
-            hits: 0,
-        }))
+        Shard {
+            cache: Mutex::new(ShardCache {
+                lists: [FreeList {
+                    head: ptr::null_mut(),
+                    last_used: 0,
+                }; MAX_CLASSES],
+                bytes: 0,
+                reserved: 0,
+                hits: 0,
+            }),
+            filled: Filled(AtomicU64::new(0)),
+        }
+    }
+
+    /// Update `filled` after the list of class `index` changed. Only writes when a
+    /// list becomes empty or stops being empty.
+    #[inline]
+    fn note_filled(&self, cache: &ShardCache, index: usize) {
+        let before = self.filled.0.load(Relaxed);
+        let bit = 1u64 << index;
+        let after = if cache.lists[index].head.is_null() {
+            before & !bit
+        } else {
+            before | bit
+        };
+        if after != before {
+            // Not a read-modify-write: the lock keeps other writers out.
+            self.filled.0.store(after, Relaxed);
+        }
     }
 
     fn pop(&self, index: usize) -> *mut u8 {
         let slack = max_slack();
-        Self::take(lock(&self.0), index, slack)
+        self.take(lock(&self.cache), index, slack)
     }
 
     /// [`pop`](Self::pop) for a thread that does not own this shard: gives up
     /// instead of waiting when the shard is busy.
     fn steal(&self, index: usize) -> *mut u8 {
+        if self.filled.0.load(Relaxed) & (1 << index) == 0 {
+            return ptr::null_mut();
+        }
         let slack = max_slack();
-        match self.0.try_lock() {
-            Ok(cache) => Self::take(cache, index, slack),
-            Err(TryLockError::Poisoned(p)) => Self::take(p.into_inner(), index, slack),
+        match self.cache.try_lock() {
+            Ok(cache) => self.take(cache, index, slack),
+            Err(TryLockError::Poisoned(p)) => self.take(p.into_inner(), index, slack),
             Err(TryLockError::WouldBlock) => ptr::null_mut(),
         }
     }
 
     /// `slack` is passed in because working it out can allocate, which must not
     /// happen with a shard locked.
-    fn take(mut cache: MutexGuard<'_, ShardCache>, index: usize, slack: usize) -> *mut u8 {
+    fn take(&self, mut cache: MutexGuard<'_, ShardCache>, index: usize, slack: usize) -> *mut u8 {
         let (region, _) = cache.detach(index, slack);
         if !region.is_null() {
             cache.hits += 1;
+            self.note_filled(&cache, index);
         }
         region
     }
@@ -161,7 +195,10 @@ impl Shard {
     /// Unmap one region of a stale class. Returns its size, or 0 if the shard
     /// has none or is busy.
     fn evict_stale(&self, now: usize) -> usize {
-        let mut cache = match self.0.try_lock() {
+        if self.filled.0.load(Relaxed) == 0 {
+            return 0;
+        }
+        let mut cache = match self.cache.try_lock() {
             Ok(cache) => cache,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => return 0,
@@ -171,6 +208,7 @@ impl Shard {
         });
         let Some(index) = stale else { return 0 };
         let (region, total) = cache.detach(index, 0);
+        self.note_filled(&cache, index);
         drop(cache);
         retire(region, total);
         total
@@ -179,7 +217,7 @@ impl Shard {
     /// Give up unused reservation, then unmap regions, least recently used classes
     /// first, until all shards together are within `ceiling`.
     fn trim(&self, ceiling: usize) {
-        let mut cache = lock(&self.0);
+        let mut cache = lock(&self.cache);
         let slack = cache.reserved - cache.bytes;
         cache.reserved -= slack;
         RESERVED.fetch_sub(slack, Relaxed);
@@ -189,6 +227,7 @@ impl Shard {
                 .min_by_key(|&i| cache.lists[i].last_used);
             let Some(index) = oldest else { return };
             let (region, total) = cache.detach(index, 0);
+            self.note_filled(&cache, index);
             retire(region, total);
         }
     }
@@ -199,7 +238,7 @@ impl Shard {
     fn push(&self, index: usize, region: *mut u8, total: usize) -> bool {
         let node = region as *mut FreeNode;
         let ceiling = cache_ceiling(); // Can allocate, so before locking.
-        let mut cache = lock(&self.0);
+        let mut cache = lock(&self.cache);
         let needed = (cache.bytes + total).saturating_sub(cache.reserved);
         if needed > 0 {
             let before = RESERVED.fetch_add(needed, Relaxed);
@@ -217,6 +256,7 @@ impl Shard {
         }
         cache.lists[index].head = node;
         cache.lists[index].last_used = TURNED_AWAY.0.load(Relaxed);
+        self.note_filled(&cache, index);
         true
     }
 
@@ -225,7 +265,7 @@ impl Shard {
     /// If a region is reused before that happens, the first write cancels the
     /// advice and no re-fault occurs. Returns bytes softened.
     fn soften(&self) -> usize {
-        let cache = lock(&self.0);
+        let cache = lock(&self.cache);
         let mut bytes = 0usize;
         for list in cache.lists.iter() {
             let mut node = list.head;
@@ -250,7 +290,7 @@ impl Shard {
 
     /// Unmap everything held in this shard, returning bytes released.
     fn drain(&self) -> usize {
-        let mut cache = lock(&self.0);
+        let mut cache = lock(&self.cache);
         let mut freed = 0usize;
         for list in cache.lists.iter_mut() {
             // Null the slot before walking the list so that a panic inside
@@ -265,6 +305,7 @@ impl Shard {
                 node = next;
             }
         }
+        self.filled.0.store(0, Relaxed);
         RESERVED.fetch_sub(cache.reserved, Relaxed);
         cache.reserved = 0;
         cache.bytes = 0;
@@ -375,7 +416,7 @@ static INSTALL_FORK_HANDLERS: extern "C" fn() = install_fork_handlers;
 extern "C" fn install_fork_handlers() {
     extern "C" fn lock_all() {
         for (i, shard) in SHARDS.iter().enumerate() {
-            let guard = lock(&shard.0);
+            let guard = lock(&shard.cache);
             // SAFETY: we hold lock `i`, which gives us slot `i`.
             unsafe {
                 FORK_GUARDS
@@ -655,7 +696,7 @@ pub fn totals() -> (u64, usize) {
         .iter()
         .take(num_shards())
         .fold((0, 0), |(hits, bytes), shard| {
-            let cache = lock(&shard.0);
+            let cache = lock(&shard.cache);
             (hits + cache.hits, bytes + cache.bytes)
         })
 }
@@ -663,6 +704,31 @@ pub fn totals() -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With every shard locked: what `filled` says must match the lists.
+    #[test]
+    fn filled_matches_the_lists() {
+        let sizes: Vec<_> = (0..8).map(|i| (64 << 10) << (i % 5)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        let live: Vec<_> = sizes.iter().map(|&n| (alloc(n, 64), n)).collect();
+                        live.into_iter().for_each(|(p, n)| dealloc(p, n, 64));
+                    }
+                });
+            }
+            for _ in 0..200 {
+                for shard in &SHARDS {
+                    let cache = lock(&shard.cache);
+                    let filled = shard.filled.0.load(Relaxed);
+                    for (i, list) in cache.lists.iter().enumerate() {
+                        assert_eq!(filled >> i & 1 == 1, !list.head.is_null(), "class {i}");
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn regions_the_kernel_refuses_to_unmap_are_reused() {
