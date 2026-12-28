@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A full cache could get the process killed at a container's memory limit. Cached
   regions are now marked as reclaimable while the process grows, so the kernel can
   take them back first.
+- Buffers of at least 64 KiB aligned to more than their size class guarantees (4 KiB
+  below 2 MiB, 2 MiB from there on) were never served from the cache. Those aligned
+  to at most 2 MiB still went into it, so a loop allocating them filled it up to
+  the ceiling with memory it did not reuse.
 
 ### Changed
 

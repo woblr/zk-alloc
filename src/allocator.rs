@@ -66,7 +66,7 @@ unsafe impl GlobalAlloc for ZkAlloc {
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if layout.size() >= LARGE_THRESHOLD {
-            cache::dealloc(ptr, layout.size(), layout.align());
+            cache::dealloc(ptr, layout.size());
         } else {
             System.dealloc(ptr, layout);
         }
