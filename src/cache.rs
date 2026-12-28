@@ -92,24 +92,52 @@ static TURNED_AWAY: Clock = Clock(AtomicUsize::new(0));
 const STALE_AFTER: usize = 32;
 
 impl ShardCache {
-    /// Unlink a region of class `index` and return it with its size, or null and
-    /// 0. Gives back all of the shard's reservation beyond `slack` unused bytes.
-    fn detach(&mut self, index: usize, slack: usize) -> (*mut u8, usize) {
-        let head = self.lists[index].head;
-        if head.is_null() {
+    /// Unlink a region of class `index` aligned to `align` and return it with its
+    /// size, or null and 0. Gives back all of the shard's reservation beyond `slack`
+    /// unused bytes.
+    fn detach(&mut self, index: usize, align: usize, slack: usize) -> (*mut u8, usize) {
+        let region = unlink(&mut self.lists[index].head, align);
+        if region.is_null() {
             return (ptr::null_mut(), 0);
         }
-        // SAFETY: `head` is a region we cached, large enough to hold a FreeNode.
-        let (next, total) = unsafe { ((*head).next, (*head).total) };
-        self.lists[index].head = next;
+        // SAFETY: a region we cached, which starts with a FreeNode.
+        let total = unsafe { (*region).total };
         self.bytes -= total;
         let excess = (self.reserved - self.bytes).saturating_sub(slack);
         if excess > 0 {
             self.reserved -= excess;
             RESERVED.fetch_sub(excess, Relaxed);
         }
-        (head as *mut u8, total)
+        (region as *mut u8, total)
     }
+}
+
+/// How many regions [`unlink`] looks at. Only alignments beyond [`region_align`]
+/// ever need more than one. When the search fails, the new region that is mapped
+/// goes to the head of a list once freed, where the next search finds it.
+const MAX_SEARCH: usize = 16;
+
+/// Take the first region aligned to `align` off a list. Null if there is none
+/// among the first [`MAX_SEARCH`].
+#[inline]
+fn unlink(head: &mut *mut FreeNode, align: usize) -> *mut FreeNode {
+    let mut link: *mut *mut FreeNode = head;
+    for _ in 0..MAX_SEARCH {
+        // SAFETY: `link` is the head or the `next` of a cached region. The lock on
+        // the list, which the caller holds, covers both.
+        unsafe {
+            let node = *link;
+            if node.is_null() {
+                break;
+            }
+            if node as usize & (align - 1) == 0 {
+                *link = (*node).next;
+                return node;
+            }
+            link = ptr::addr_of_mut!((*node).next);
+        }
+    }
+    ptr::null_mut()
 }
 
 // The raw pointers only ever name regions this allocator owns, and every access
@@ -164,29 +192,35 @@ impl Shard {
         }
     }
 
-    fn pop(&self, index: usize) -> *mut u8 {
+    fn pop(&self, index: usize, align: usize) -> *mut u8 {
         let slack = max_slack();
-        self.take(lock(&self.cache), index, slack)
+        self.take(lock(&self.cache), index, align, slack)
     }
 
     /// [`pop`](Self::pop) for a thread that does not own this shard: gives up
     /// instead of waiting when the shard is busy.
-    fn steal(&self, index: usize) -> *mut u8 {
+    fn steal(&self, index: usize, align: usize) -> *mut u8 {
         if self.filled.0.load(Relaxed) & (1 << index) == 0 {
             return ptr::null_mut();
         }
         let slack = max_slack();
         match self.cache.try_lock() {
-            Ok(cache) => self.take(cache, index, slack),
-            Err(TryLockError::Poisoned(p)) => self.take(p.into_inner(), index, slack),
+            Ok(cache) => self.take(cache, index, align, slack),
+            Err(TryLockError::Poisoned(p)) => self.take(p.into_inner(), index, align, slack),
             Err(TryLockError::WouldBlock) => ptr::null_mut(),
         }
     }
 
     /// `slack` is passed in because working it out can allocate, which must not
     /// happen with a shard locked.
-    fn take(&self, mut cache: MutexGuard<'_, ShardCache>, index: usize, slack: usize) -> *mut u8 {
-        let (region, _) = cache.detach(index, slack);
+    fn take(
+        &self,
+        mut cache: MutexGuard<'_, ShardCache>,
+        index: usize,
+        align: usize,
+        slack: usize,
+    ) -> *mut u8 {
+        let (region, _) = cache.detach(index, align, slack);
         if !region.is_null() {
             cache.hits += 1;
             self.note_filled(&cache, index);
@@ -209,7 +243,7 @@ impl Shard {
             !list.head.is_null() && now.saturating_sub(list.last_used) >= STALE_AFTER
         });
         let Some(index) = stale else { return 0 };
-        let (region, total) = cache.detach(index, 0);
+        let (region, total) = cache.detach(index, 1, 0);
         self.note_filled(&cache, index);
         drop(cache);
         retire(region, total);
@@ -228,7 +262,7 @@ impl Shard {
                 .filter(|&i| !cache.lists[i].head.is_null())
                 .min_by_key(|&i| cache.lists[i].last_used);
             let Some(index) = oldest else { return };
-            let (region, total) = cache.detach(index, 0);
+            let (region, total) = cache.detach(index, 1, 0);
             self.note_filled(&cache, index);
             retire(region, total);
         }
@@ -380,15 +414,13 @@ fn add_spare(node: *mut FreeNode, total: usize) {
     SPARE_COUNT.fetch_add(1, Relaxed);
 }
 
-fn take_spare(index: usize) -> *mut u8 {
+fn take_spare(index: usize, align: usize) -> *mut u8 {
     if SPARE_COUNT.load(Relaxed) == 0 {
         return ptr::null_mut();
     }
     let mut spares = lock(&SPARES);
-    let node = spares.0[index];
+    let node = unlink(&mut spares.0[index], align);
     if !node.is_null() {
-        // SAFETY: a spare region, which starts with a FreeNode.
-        spares.0[index] = unsafe { (*node).next };
         SPARE_COUNT.fetch_sub(1, Relaxed);
     }
     node as *mut u8
@@ -488,17 +520,18 @@ fn shard_index() -> usize {
     id & (num_shards() - 1)
 }
 
-/// Take a cached region of class `index`: from this thread's shard if it has
-/// one, otherwise from any other shard that is not busy. Null if none is found.
-fn take_cached(index: usize) -> *mut u8 {
+/// Take a cached region of class `index` aligned to `align`: from this thread's
+/// shard if it has one, otherwise from any other shard that is not busy. Null if
+/// none is found.
+fn take_cached(index: usize, align: usize) -> *mut u8 {
     let own = shard_index();
-    let region = SHARDS[own].pop(index);
+    let region = SHARDS[own].pop(index, align);
     if !region.is_null() {
         return region;
     }
     let n = num_shards();
     (1..n)
-        .map(|i| SHARDS[(own + i) & (n - 1)].steal(index))
+        .map(|i| SHARDS[(own + i) & (n - 1)].steal(index, align))
         .find(|r| !r.is_null())
         .unwrap_or(ptr::null_mut())
 }
@@ -549,22 +582,20 @@ pub fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
 /// Returns the region and whether it came from the cache (and so may be dirty).
 fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     let class = class_of(size);
-    let ra = region_align(class.total);
 
-    // Regions too large to retain are never in the cache. A pooled region of this
-    // class is only guaranteed to be `ra`-aligned, so it can only satisfy
-    // requests whose alignment that meets.
-    if class.total <= CACHE_MAX_REGION && align <= ra {
-        let mut region = take_cached(class.index);
+    // Regions too large to retain are never in the cache.
+    if class.total <= CACHE_MAX_REGION {
+        let mut region = take_cached(class.index, align);
         if region.is_null() {
-            region = take_spare(class.index);
+            region = take_spare(class.index, align);
         }
         if !region.is_null() {
             return (region, true);
         }
     }
 
-    (map_fresh(class.total, align.max(ra)), false)
+    let align = align.max(region_align(class.total));
+    (map_fresh(class.total, align), false)
 }
 
 /// Grow a large allocation into a bigger size class. Returns null if it could
@@ -598,7 +629,7 @@ pub unsafe fn grow(ptr: *mut u8, old_size: usize, new_size: usize, align: usize)
     }
 
     ptr::copy_nonoverlapping(ptr, new_ptr, old_size);
-    dealloc(ptr, old_size, align);
+    dealloc(ptr, old_size);
     new_ptr
 }
 
@@ -615,36 +646,34 @@ pub unsafe fn grow(ptr: *mut u8, old_size: usize, new_size: usize, align: usize)
 /// alignment `align`, and `new_size` must be of a smaller class.
 pub unsafe fn shrink(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
     let (old, new) = (class_of(old_size), class_of(new_size));
-    let ra = region_align(new.total);
     let trim = || sys::trim(ptr, old.total, new.total);
 
     let mut target = ptr::null_mut();
-    if new.total <= CACHE_MAX_REGION && align <= ra {
-        target = take_cached(new.index);
+    if new.total <= CACHE_MAX_REGION {
+        target = take_cached(new.index, align);
     }
     if target.is_null() {
         if new.total > old.total / 2 && trim() {
             return ptr;
         }
-        target = map_fresh(new.total, align.max(ra));
+        target = map_fresh(new.total, align.max(region_align(new.total)));
     }
     if target.is_null() {
         // Out of memory, but giving some back should still work.
         return if trim() { ptr } else { target };
     }
     ptr::copy_nonoverlapping(ptr, target, new_size);
-    dealloc(ptr, old_size, align);
+    dealloc(ptr, old_size);
     target
 }
 
 /// Return a large region. Caches it for reuse unless that would push the cache
 /// past its byte ceiling and nothing stale can make room, in which case the
 /// pages go back to the kernel.
-pub fn dealloc(ptr: *mut u8, size: usize, align: usize) {
+pub fn dealloc(ptr: *mut u8, size: usize) {
     let class = class_of(size);
 
-    let cacheable = class.total <= CACHE_MAX_REGION && align <= HUGE_PAGE;
-    if cacheable {
+    if class.total <= CACHE_MAX_REGION {
         let shard = &SHARDS[shard_index()];
         if shard.push(class.index, ptr, class.total)
             || (class.total <= cache_ceiling()
@@ -768,7 +797,7 @@ mod tests {
                 s.spawn(|| {
                     for _ in 0..200 {
                         let live: Vec<_> = sizes.iter().map(|&n| (alloc(n, 64), n)).collect();
-                        live.into_iter().for_each(|(p, n)| dealloc(p, n, 64));
+                        live.into_iter().for_each(|(p, n)| dealloc(p, n));
                     }
                 });
             }
@@ -788,14 +817,13 @@ mod tests {
     fn regions_the_kernel_refuses_to_unmap_are_reused() {
         const SIZE: usize = 48 << 20; // No other test uses this class.
         const TOUCHED: usize = 1 << 20;
-        // Too large an alignment to be cached.
-        let p = alloc(SIZE, 4 * HUGE_PAGE);
+        let p = alloc(SIZE, 64);
         assert!(!p.is_null());
         // SAFETY: within the region, which stays mapped throughout.
         unsafe { p.add(TOUCHED).write(1) };
 
         sys::REFUSE_UNMAP.with(|r| r.set(true));
-        dealloc(p, SIZE, 4 * HUGE_PAGE);
+        retire(p, SIZE);
         assert_eq!(SPARE_COUNT.load(Relaxed), 1);
         assert_eq!(unsafe { p.add(TOUCHED).read() }, 0, "memory not released");
         retire_spares();
@@ -811,7 +839,7 @@ mod tests {
         let start = unsafe { std::slice::from_raw_parts(q, TOUCHED) };
         assert!(start.iter().all(|&b| b == 0), "bookkeeping left behind");
 
-        dealloc(q, SIZE, 4 * HUGE_PAGE);
+        retire(q, SIZE);
         assert_eq!(SPARE_COUNT.load(Relaxed), 1);
         sys::REFUSE_UNMAP.with(|r| r.set(false));
         let unmapped = STATS.unmapped.load(Relaxed);
