@@ -18,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Buffers over 256 MiB are cached if they take up at most a quarter of the ceiling
+  (and 3.5 GiB). They never were before, however high the ceiling. Nothing changes
+  with the default ceiling. With one above 1 GiB, peak memory can rise.
 - Finding a cached region that another thread freed no longer tries the lock of
   every shard. With 64 shards, as on a large server, this takes about 0.1 µs
   instead of 0.6 µs.
