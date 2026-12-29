@@ -59,18 +59,26 @@ pub fn region_align(total: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CACHE_MAX_REGION, MAX_CLASSES};
+    use crate::config::MAX_CLASSES;
+
+    /// The largest class that is cached. No allocation can be that large on a 32-bit
+    /// system, where the sizes above 1 GiB would overflow in these tests.
+    const LARGEST: usize = if usize::BITS == 64 { 7 << 29 } else { 1 << 30 };
 
     #[test]
     fn class_is_at_least_request_and_within_25_percent() {
         let mut size = LARGE_THRESHOLD;
-        while size <= CACHE_MAX_REGION {
+        while size <= LARGEST {
             let c = class_of(size);
             assert!(c.total >= size, "class {} < request {}", c.total, size);
             // Waste is bounded by the grid spacing (a quarter of the power).
             assert!((c.total - size) * 4 <= c.total, "waste too high at {size}");
             assert!(c.index < MAX_CLASSES, "index {} overflow", c.index);
-            size += LARGE_THRESHOLD / 2 + 1;
+            size += size / 64 + 1;
+        }
+        if usize::BITS == 64 {
+            assert_eq!(class_of(LARGEST).index, MAX_CLASSES - 1);
+            assert_eq!(class_of(LARGEST + 1).index, MAX_CLASSES);
         }
     }
 
@@ -98,7 +106,7 @@ mod tests {
     fn classes_are_strictly_increasing() {
         let mut last = 0;
         let mut size = LARGE_THRESHOLD;
-        while size <= CACHE_MAX_REGION {
+        while size <= LARGEST {
             let c = class_of(size);
             assert!(c.total > last || c.total == class_of(size - 1).total);
             last = c.total;

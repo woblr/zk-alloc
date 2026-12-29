@@ -236,6 +236,11 @@ lives in registers and on the stack, beyond its reach.
   `zk_alloc::cache_ceiling()` returns the value in effect. Raise it when proving is genuinely
   allocation-bound and you have the memory. This is the lever between proving
   speed (a bigger cache stays warmer) and resident footprint.
+- **Buffers over 256 MiB** are cached only if they fit in a quarter of the ceiling,
+  which the default never allows. With a ceiling of `4G`, allocating, filling and
+  freeing 1 GiB over and over took 72 ms per round instead of 600. It is no free
+  win: Plonky3 at 2^20 rows was no faster with that ceiling, and peaked at 1797 MB
+  instead of 1414 MB.
 - `zk_alloc::stats()` reports the cache hit rate — useful for confirming the
   cache is actually being reused for your workload.
 - `zk_alloc::soften_cache()` hints the cached regions reclaimable under memory

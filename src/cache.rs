@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use crate::config::{
-    cache_ceiling, num_shards, page_size, CACHE_MAX_REGION, HUGE_PAGE, MAX_CLASSES, MAX_SHARDS,
+    cache_ceiling, num_shards, page_size, worth_caching, HUGE_PAGE, MAX_CLASSES, MAX_SHARDS,
 };
 use crate::size_class::{class_of, region_align};
 use crate::stats::STATS;
@@ -392,7 +392,7 @@ static SPARE_COUNT: AtomicUsize = AtomicUsize::new(0);
 fn retire(region: *mut u8, total: usize) {
     if sys::unmap(region, total) {
         STATS.unmapped.fetch_add(1, Relaxed);
-    } else if total <= CACHE_MAX_REGION {
+    } else if class_of(total).index < MAX_CLASSES {
         add_spare(region as *mut FreeNode, total);
     }
     // Larger regions are not reused, and only their address space is lost.
@@ -583,8 +583,9 @@ pub fn alloc_zeroed(size: usize, align: usize) -> *mut u8 {
 fn acquire(size: usize, align: usize) -> (*mut u8, bool) {
     let class = class_of(size);
 
-    // Regions too large to retain are never in the cache.
-    if class.total <= CACHE_MAX_REGION {
+    // Whether one this large would be cached now does not matter: the ceiling may
+    // have been higher before.
+    if class.index < MAX_CLASSES {
         let mut region = take_cached(class.index, align);
         if region.is_null() {
             region = take_spare(class.index, align);
@@ -649,7 +650,7 @@ pub unsafe fn shrink(ptr: *mut u8, old_size: usize, new_size: usize, align: usiz
     let trim = || sys::trim(ptr, old.total, new.total);
 
     let mut target = ptr::null_mut();
-    if new.total <= CACHE_MAX_REGION {
+    if new.index < MAX_CLASSES {
         target = take_cached(new.index, align);
     }
     if target.is_null() {
@@ -673,7 +674,7 @@ pub unsafe fn shrink(ptr: *mut u8, old_size: usize, new_size: usize, align: usiz
 pub fn dealloc(ptr: *mut u8, size: usize) {
     let class = class_of(size);
 
-    if class.total <= CACHE_MAX_REGION {
+    if class.index < MAX_CLASSES && worth_caching(class.total) {
         let shard = &SHARDS[shard_index()];
         if shard.push(class.index, ptr, class.total)
             || (class.total <= cache_ceiling()

@@ -71,15 +71,18 @@ pub const HUGE_PAGE: usize = 2 * 1024 * 1024;
 /// otherwise bounce off `mmap`/`munmap` land in our resident cache instead.
 pub const LARGE_THRESHOLD: usize = 64 * 1024;
 
-/// Regions larger than this are mapped and unmapped on demand rather than
-/// retained — holding multi-hundred-MB buffers resident rarely pays off and
-/// the address space is better returned.
-pub const CACHE_MAX_REGION: usize = 256 * 1024 * 1024;
+/// Whether a region of `total` bytes may be cached when freed, if there is room.
+/// Up to 256 MiB always. Bigger ones may take a quarter of the ceiling, so that a
+/// few buffers do not fill it. With the default ceiling, that rules them out.
+#[inline]
+pub fn worth_caching(total: usize) -> bool {
+    total <= 256 * 1024 * 1024 || total <= cache_ceiling() / 4
+}
 
-/// Number of size classes between [`LARGE_THRESHOLD`] and [`CACHE_MAX_REGION`].
-/// Four classes per power of two from 2^16 up to 2^28 is 52; rounded up for
-/// headroom so the index never escapes the fixed shard arrays.
-pub const MAX_CLASSES: usize = 56;
+/// Number of size classes that can be cached: four per power of two from
+/// [`LARGE_THRESHOLD`], so up to 3.5 GiB. Bigger regions have a higher index and are
+/// never cached.
+pub const MAX_CLASSES: usize = 64;
 
 /// Upper bound on cache shards. The real count is the CPU count rounded to a
 /// power of two, capped here.
